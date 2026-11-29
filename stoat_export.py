@@ -502,18 +502,41 @@ def launch_gui():
     style.configure("Status.TLabel", foreground=muted)
     style.configure("Card.TFrame", background=surface)
     style.configure("Card.TLabel", background=surface, foreground=ink)
+    style.map("Card.TLabel", background=[("disabled", surface)], foreground=[("disabled", "#697d87")])
     style.configure("Section.TLabel", background=surface, foreground=ink, font=section_font)
     style.configure("Hint.TLabel", background=surface, foreground=muted)
+    style.map("Hint.TLabel", background=[("disabled", surface)], foreground=[("disabled", "#697d87")])
     style.configure("Card.TCheckbutton", background=surface, foreground=ink)
-    style.map("Card.TCheckbutton", background=[("active", surface)])
-    for widget_style in ("TEntry", "TCombobox"):
-        style.configure(widget_style, padding=6, bordercolor=border, lightcolor=border, darkcolor=border)
-        style.map(widget_style, bordercolor=[("focus", accent)], fieldbackground=[("readonly", surface)])
-    style.configure("TButton", padding=(13, 7))
+    style.map("Card.TCheckbutton", background=[("active", surface)], foreground=[("disabled", "#697d87")])
+    style.configure("TEntry", padding=(6, 3), bordercolor=border, lightcolor=border, darkcolor=border)
+    style.map(
+        "TEntry", bordercolor=[("focus", accent)],
+        fieldbackground=[("disabled", "#edf1f3")], foreground=[("disabled", "#697d87")],
+    )
+    style.configure("TButton", padding=(11, 5))
+    style.configure("Choice.Toolbutton", padding=(9, 4), background="#edf1f3", foreground=ink, bordercolor=border)
+    style.map(
+        "Choice.Toolbutton",
+        background=[("disabled", "selected", "#c2d8d3"), ("disabled", "#eef2f4"),
+                    ("selected", accent), ("active", "#dcece8")],
+        foreground=[("disabled", "#566b76"), ("selected", surface)],
+        bordercolor=[("focus", "#189381"), ("selected", accent)],
+    )
     style.configure("Export.TButton", foreground=surface, background=accent)
     style.map("Export.TButton", foreground=[("disabled", muted)],
               background=[("disabled", "#d9e1e4"), ("active", "#0e5149")])
     style.configure("Horizontal.TProgressbar", background=accent, troughcolor="#d9e1e4")
+
+    def choice_buttons(parent, variable, choices, card_surface=False):
+        group = ttk.Frame(parent, style="Card.TFrame" if card_surface else "TFrame")
+        buttons = {}
+        for column, value in enumerate(choices):
+            button = ttk.Radiobutton(
+                group, text=value, value=value, variable=variable, style="Choice.Toolbutton",
+            )
+            button.grid(row=0, column=column, padx=(0 if column == 0 else 5, 0), sticky="w")
+            buttons[value] = button
+        return group, buttons
 
     class SignInDialog(simpledialog.Dialog):
         def __init__(self, challenge=None):
@@ -528,9 +551,9 @@ def launch_gui():
             if self.challenge:
                 self.methods = dict(MFA_METHODS[method] for method in self.challenge.methods)
                 ttk.Label(frame, text="Verification method").grid(row=0, column=0, sticky="w", padx=(0, 12))
-                self.method = ttk.Combobox(frame, state="readonly", values=tuple(self.methods), width=27)
-                self.method.current(0)
-                self.method.grid(row=0, column=1, sticky="ew", pady=4)
+                self.method = tk.StringVar(master=self, value=next(iter(self.methods)))
+                group, _ = choice_buttons(frame, self.method, self.methods)
+                group.grid(row=0, column=1, sticky="w", pady=4)
                 label = "Code or password" if "password" in self.methods.values() else "Verification code"
             else:
                 ttk.Label(frame, text="Email").grid(row=0, column=0, sticky="w", padx=(0, 12))
@@ -571,18 +594,18 @@ def launch_gui():
             self.secret.delete(0, "end")
             return True
 
-    outer = ttk.Frame(root, padding=(24, 18))
+    outer = ttk.Frame(root, padding=(24, 14))
     outer.pack(fill="both", expand=True)
     outer.columnconfigure(0, weight=1)
     ttk.Label(outer, text="Stoat Exporter", style="Title.TLabel").grid(
-        row=0, column=0, sticky="w", pady=(0, 14)
+        row=0, column=0, sticky="w", pady=(0, 10)
     )
 
     label_width = default_font.measure("Number of messages") + 12
 
     def card(row, title):
-        frame = ttk.Frame(outer, padding=(16, 12), style="Card.TFrame")
-        frame.grid(row=row, column=0, sticky="ew", pady=(0, 10))
+        frame = ttk.Frame(outer, padding=(16, 9), style="Card.TFrame")
+        frame.grid(row=row, column=0, sticky="ew", pady=(0, 8))
         frame.columnconfigure(0, minsize=label_width)
         frame.columnconfigure(1, weight=1)
         ttk.Label(frame, text=title, style="Section.TLabel").grid(
@@ -590,109 +613,108 @@ def launch_gui():
         )
         return frame
 
-    def field_label(frame, row, label):
-        ttk.Label(frame, text=label, style="Card.TLabel").grid(
-            row=row, column=0, sticky="w", padx=(0, 12), pady=3
-        )
-
     controls = []
 
-    def entry(frame, row, label, variable, **options):
-        if label is not None:
-            field_label(frame, row, label)
+    def field_label(frame, row, label, enabled_when=None, column=0):
+        widget = ttk.Label(frame, text=label, style="Card.TLabel")
+        widget.grid(row=row, column=column, sticky="w", padx=(12 if column else 0, 9), pady=2)
+        controls.append((widget, enabled_when))
+
+    def entry(frame, row, label, variable, enabled_when=None, column=0, **options):
+        field_label(frame, row, label, enabled_when, column)
         field = ttk.Entry(frame, textvariable=variable, width=18, **options)
-        field.grid(row=row, column=1, sticky="ew", pady=3)
-        controls.append((field, "normal"))
+        field.grid(row=row, column=column + 1, sticky="ew", pady=2)
+        controls.append((field, enabled_when))
         return field
 
-    def combo(frame, row, label, variable, choices):
-        field_label(frame, row, label)
-        field = ttk.Combobox(frame, textvariable=variable, values=choices, state="readonly", width=18)
-        field.grid(row=row, column=1, sticky="w", pady=3)
-        controls.append((field, "readonly"))
-        return field
+    def choice_row(frame, row, label, variable, choices, enabled_when=None):
+        field_label(frame, row, label, enabled_when)
+        group, buttons = choice_buttons(frame, variable, choices, card_surface=True)
+        group.grid(row=row, column=1, columnspan=2, sticky="w", pady=2)
+        controls.extend((button, enabled_when) for button in buttons.values())
+        return buttons
 
     connection = card(1, "Connection")
     channel_mode, dm_mode = "Channel or chat link", "Direct message"
     target_mode = tk.StringVar(value=channel_mode)
-    target_label = tk.StringVar(value="Chat link or ID")
     target_value = tk.StringVar()
     recipient_value = tk.StringVar()
     token_kind = tk.StringVar(value="Session")
-    token_value = tk.StringVar()
-    token_visible = tk.BooleanVar()
-    target_mode_field = combo(connection, 1, "Chat type", target_mode, (channel_mode, dm_mode))
-    ttk.Label(connection, textvariable=target_label, style="Card.TLabel").grid(
-        row=2, column=0, sticky="w", padx=(0, 12), pady=3
-    )
-    target_field = entry(connection, 2, None, target_value)
-    combo(connection, 3, "Token type", token_kind, ("Session", "Bot"))
-    token_field = entry(connection, 4, "Token", token_value, show="*", exportselection=False)
 
-    def show_target(_event=None):
-        by_user = target_mode.get() == dm_mode
-        target_label.set("Recipient user ID" if by_user else "Chat link or ID")
-        target_field.configure(textvariable=recipient_value if by_user else target_value)
-        target_field.focus_set()
+    def channel_selected():
+        return target_mode.get() == channel_mode
 
-    target_mode_field.bind("<<ComboboxSelected>>", show_target)
+    def dm_selected():
+        return target_mode.get() == dm_mode
 
-    def toggle_token():
-        token_field.configure(show="" if token_visible.get() else "*")
+    def session_selected():
+        return token_kind.get() == "Session"
 
-    reveal = ttk.Checkbutton(
-        connection, text="Show", variable=token_visible, command=toggle_token, style="Card.TCheckbutton"
-    )
-    reveal.grid(row=4, column=2, padx=(10, 0), sticky="w")
-    controls.append((reveal, "normal"))
+    def bot_selected():
+        return token_kind.get() == "Bot"
+
+    choice_row(connection, 1, "Chat type", target_mode, (channel_mode, dm_mode))
+    target_fields = ttk.Frame(connection, style="Card.TFrame")
+    target_fields.grid(row=2, column=0, columnspan=3, sticky="ew")
+    target_fields.columnconfigure(0, minsize=label_width)
+    target_fields.columnconfigure((1, 3), weight=1, uniform="chat-fields")
+    target_field = entry(target_fields, 0, "Chat link or ID", target_value, channel_selected)
+    entry(target_fields, 0, "Recipient user ID", recipient_value, dm_selected, column=2)
+    token_buttons = choice_row(connection, 3, "Token type", token_kind, ("Session", "Bot"))
+
+    def token_row(row, label, enabled_when):
+        value = tk.StringVar()
+        visible = tk.BooleanVar()
+        field = entry(connection, row, label, value, enabled_when, show="*", exportselection=False)
+        visible.trace_add("write", lambda *_: field.configure(show="" if visible.get() else "*"))
+        actions = ttk.Frame(connection, style="Card.TFrame")
+        actions.grid(row=row, column=2, sticky="w", padx=(9, 0))
+        reveal = ttk.Checkbutton(actions, text="Show", variable=visible, style="Card.TCheckbutton")
+        reveal.grid(row=0, column=0, sticky="w")
+        controls.append((reveal, enabled_when))
+        return value, visible, actions
+
+    session_token, session_visible, session_actions = token_row(4, "Session token", session_selected)
+    bot_token, bot_visible, _ = token_row(5, "Bot token", bot_selected)
 
     selection_card = card(2, "Message range")
     latest_mode, date_mode, message_mode, all_mode = (
         "Latest N messages", "Date and time", "First / last message", "All history"
     )
     mode = tk.StringVar(value=latest_mode)
-    mode_field = combo(selection_card, 1, "Export", mode, (latest_mode, date_mode, message_mode, all_mode))
-    details = ttk.Frame(selection_card, style="Card.TFrame")
-    details.grid(row=2, column=0, columnspan=3, sticky="ew")
-    details.columnconfigure(0, weight=1)
-    panels = {}
-    for name in (latest_mode, date_mode, message_mode, all_mode):
-        panel = ttk.Frame(details, style="Card.TFrame")
-        panel.grid(row=0, column=0, sticky="ew")
-        panel.columnconfigure(0, minsize=label_width)
-        panel.columnconfigure(1, weight=1)
-        panels[name] = panel
+    choice_row(selection_card, 1, "Export", mode, (latest_mode, date_mode, message_mode, all_mode))
+
+    def latest_selected():
+        return mode.get() == latest_mode
+
+    def date_selected():
+        return mode.get() == date_mode
+
+    def message_selected():
+        return mode.get() == message_mode
 
     count = tk.StringVar(value="100")
-    entry(panels[latest_mode], 0, "Number of messages", count)
+    entry(selection_card, 2, "Number of messages", count, latest_selected)
+    details = ttk.Frame(selection_card, style="Card.TFrame")
+    details.grid(row=3, column=0, columnspan=3, sticky="ew")
+    details.columnconfigure(0, minsize=label_width)
+    details.columnconfigure((1, 3), weight=1, uniform="range-fields")
+
     start_date, end_date = tk.StringVar(), tk.StringVar()
     date_zone = tk.StringVar(value="Local time")
-    entry(panels[date_mode], 0, "Start date / time", start_date)
-    entry(panels[date_mode], 1, "End date / time", end_date)
-    combo(panels[date_mode], 2, "Time zone", date_zone, ("Local time", "UTC"))
+    entry(details, 0, "Start date / time", start_date, date_selected)
+    entry(details, 0, "End date / time", end_date, date_selected, column=2)
+    choice_row(details, 1, "Time zone", date_zone, ("Local time", "UTC"), date_selected)
     first_message, last_message = tk.StringVar(), tk.StringVar()
-    entry(panels[message_mode], 0, "First message", first_message)
-    entry(panels[message_mode], 1, "Last message", last_message)
-    for name, row, hint in (
-        (date_mode, 3, "YYYY-MM-DD or YYYY-MM-DD HH:MM. Either endpoint may be blank."),
-        (message_mode, 2, "Paste message links or IDs. Either endpoint may be blank."),
+    entry(details, 3, "First message", first_message, message_selected)
+    entry(details, 3, "Last message", last_message, message_selected, column=2)
+    for row, hint, enabled_when in (
+        (2, "YYYY-MM-DD or YYYY-MM-DD HH:MM. Either endpoint may be blank.", date_selected),
+        (4, "Paste message links or IDs. Either endpoint may be blank.", message_selected),
     ):
-        ttk.Label(panels[name], text=hint, style="Hint.TLabel", wraplength=450).grid(
-            row=row, column=0, columnspan=2, sticky="w", pady=(5, 0)
-        )
-
-    def show_range(_event=None):
-        for name, panel in panels.items():
-            if mode.get() == name:
-                panel.grid()
-            else:
-                panel.grid_remove()
-        root.update_idletasks()
-        height = root.winfo_reqheight()
-        root.minsize(root.winfo_reqwidth(), height)
-        root.geometry(f"{max(680, root.winfo_width(), root.winfo_reqwidth())}x{height}")
-
-    mode_field.bind("<<ComboboxSelected>>", show_range)
+        widget = ttk.Label(details, text=hint, style="Hint.TLabel")
+        widget.grid(row=row, column=1, columnspan=3, sticky="w", pady=(2, 5))
+        controls.append((widget, enabled_when))
 
     destination = card(3, "Output")
     output_value = tk.StringVar(value=str(DEFAULT_OUTPUT))
@@ -731,18 +753,20 @@ def launch_gui():
         if process is not None:
             root.after(150, check_folder_opener)
 
-    browse_button = ttk.Button(destination, text="Browse", command=browse)
-    browse_button.grid(row=1, column=2, padx=(10, 0))
-    controls.append((browse_button, "normal"))
-    folder_button = ttk.Button(destination, text="Open output folder", command=show_output_folder)
-    folder_button.grid(row=2, column=1, sticky="w", pady=(4, 0))
-    controls.append((folder_button, "normal"))
+    output_actions = ttk.Frame(destination, style="Card.TFrame")
+    output_actions.grid(row=1, column=2, padx=(9, 0))
+    browse_button = ttk.Button(output_actions, text="Browse", command=browse)
+    browse_button.grid(row=0, column=0, padx=(0, 5))
+    controls.append((browse_button, None))
+    folder_button = ttk.Button(output_actions, text="Open output folder", command=show_output_folder)
+    folder_button.grid(row=0, column=1)
+    controls.append((folder_button, None))
 
     footer = ttk.Frame(outer)
     footer.grid(row=4, column=0, sticky="ew")
     footer.columnconfigure(0, weight=1)
     status = tk.StringVar(value="Ready")
-    ttk.Label(footer, textvariable=status, style="Status.TLabel", wraplength=360).grid(
+    ttk.Label(footer, textvariable=status, style="Status.TLabel", width=44).grid(
         row=0, column=0, sticky="w", padx=(0, 10)
     )
     progress = ttk.Progressbar(footer, mode="indeterminate", takefocus=False)
@@ -754,9 +778,22 @@ def launch_gui():
     closing = False
     owned_token = None
 
+    def refresh_controls(*_):
+        if dm_selected() and bot_selected():
+            token_kind.set("Session")
+            return
+        if session_selected():
+            bot_visible.set(False)
+        else:
+            session_visible.set(False)
+        for widget, enabled_when in controls:
+            enabled = cancel is None and (enabled_when is None or enabled_when())
+            widget.state(["!disabled"] if enabled else ["disabled"])
+        if dm_selected():
+            token_buttons["Bot"].state(["disabled"])
+
     def set_running(running, can_cancel=False):
-        for widget, idle_state in controls:
-            widget.configure(state="disabled" if running else idle_state)
+        refresh_controls()
         export_button.configure(state="disabled" if running else "normal")
         cancel_button.configure(state="normal" if can_cancel else "disabled")
         if running:
@@ -850,8 +887,8 @@ def launch_gui():
             if kind == "signed-in":
                 owned_token = payload
             elif kind == "signed-out":
-                if token_value.get() == owned_token:
-                    token_value.set("")
+                if session_token.get() == owned_token:
+                    session_token.set("")
                 owned_token = None
             if closing:
                 if kind == "sign-out-error":
@@ -876,9 +913,8 @@ def launch_gui():
                 messagebox.showerror("Export failed", payload, parent=root)
             elif kind == "signed-in":
                 token_kind.set("Session")
-                token_visible.set(False)
-                toggle_token()
-                token_value.set(owned_token)
+                session_visible.set(False)
+                session_token.set(owned_token)
                 sign_in_button.configure(text="Sign out")
                 status.set("Signed in to Stoat")
             elif kind == "signed-out":
@@ -905,23 +941,21 @@ def launch_gui():
     def start_export():
         if cancel is not None:
             return
-        token_header = BOT_TOKEN if token_kind.get() == "Bot" else SESSION_TOKEN
+        token_header = BOT_TOKEN if bot_selected() else SESSION_TOKEN
         try:
             recipient = None
             channel = None
-            if target_mode.get() == dm_mode:
+            if dm_selected():
                 recipient = user_id(recipient_value.get())
-                if token_header == BOT_TOKEN:
-                    raise ValueError("Choose a Session token or click Sign in to Stoat to look up a DM.")
             else:
                 channel = channel_id(target_value.get())
-            token = validate_token(token_value.get())
+            token = validate_token(bot_token.get() if bot_selected() else session_token.get())
             output = output_path(output_value.get())
-            if mode.get() == latest_mode:
+            if latest_selected():
                 selection = latest_range(count.get())
-            elif mode.get() == date_mode:
+            elif date_selected():
                 selection = date_range(start_date.get(), end_date.get(), date_zone.get() == "UTC")
-            elif mode.get() == message_mode:
+            elif message_selected():
                 selection = message_range(first_message.get(), last_message.get(), channel)
             else:
                 selection = ExportRange()
@@ -929,24 +963,30 @@ def launch_gui():
             messagebox.showerror("Check export settings", str(error), parent=root)
             return
 
-        token_visible.set(False)
-        toggle_token()
+        session_visible.set(False)
+        bot_visible.set(False)
         start_task(
             "Connecting to Stoat...", run_export, channel, recipient, token, token_header, selection, output,
             can_cancel=True,
         )
 
-    sign_in_button = ttk.Button(connection, text="Sign in to Stoat", command=toggle_sign_in)
-    sign_in_button.grid(row=3, column=2, padx=(10, 0), sticky="w")
-    controls.append((sign_in_button, "normal"))
+    sign_in_button = ttk.Button(session_actions, text="Sign in to Stoat", command=toggle_sign_in, width=13)
+    sign_in_button.grid(row=0, column=1, padx=(6, 0))
+    controls.append((sign_in_button, session_selected))
     cancel_button = ttk.Button(footer, text="Cancel", command=stop_export, state="disabled")
     cancel_button.grid(row=0, column=1, padx=(0, 8))
     export_button = ttk.Button(footer, text="Export messages", command=start_export, style="Export.TButton")
     export_button.grid(row=0, column=2)
     root.protocol("WM_DELETE_WINDOW", close)
 
+    for choice in (target_mode, token_kind, mode):
+        choice.trace_add("write", refresh_controls)
+    refresh_controls()
     root.resizable(True, False)
-    show_range()
+    root.update_idletasks()
+    width, height = max(680, root.winfo_reqwidth()), root.winfo_reqheight()
+    root.minsize(width, height)
+    root.geometry(f"{width}x{height}")
     target_field.focus_set()
     root.mainloop()
     return 0
