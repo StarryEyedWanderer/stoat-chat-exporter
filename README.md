@@ -21,7 +21,7 @@ python3 stoat_export.py
    - **Server channel or group DM** — Select **Channel or chat link** and paste its chat link or channel ID.
    - **One-to-one DM** — In Stoat, right-click the other person and select **Copy User ID**. In the exporter, select **Direct message** and paste it into **Recipient user ID**. The exporter finds the existing conversation for the signed-in account.
 2. Click **Sign in to Stoat**, enter your email and password, and complete two-factor verification if prompted. This fills the masked token field. You can also paste a **Session** or **Bot** token manually. Looking up a DM by user ID requires a session token.
-3. Choose the message range and the destination text file, then click **Export messages**. Pick a new filename for each export or use **Browse** to save it elsewhere.
+3. Choose the message range and click **Export messages**. The default is `exports/stoat_channel.txt` in the directory you run the exporter from. Leave **Text file** blank to use that default, or use **Browse** to save elsewhere. Click **Open output folder** to open the destination in your file manager.
 
 | Range | What it exports |
 | --- | --- |
@@ -48,7 +48,7 @@ python3 stoat_export.py CHANNEL_ID --start-date 2026-11-13 --end-date 2026-11-13
 python3 stoat_export.py --help
 ```
 
-Omit range flags to export all readable history. Omit `-o` to write to `stoat_channel.txt` in the current directory.
+Omit range flags to export all readable history. Omit `-o` to save to `exports/stoat_channel.txt` in the current directory.
 
 ## Output and troubleshooting
 
@@ -56,6 +56,6 @@ Omit range flags to export all readable history. Omit `-o` to write to `stoat_ch
 - **HTTP 403 or 404** — Check the chat link or ID and the account’s access to its message history. For a copied user ID, choose **Direct message**.
 - **No existing one-to-one DM found** — Confirm that you copied the other person’s user ID and signed in to the Stoat account you chatted with.
 - **HTTP 401** — Sign in again or provide a fresh token.
-- **Output file already exists** — Choose a different filename.
+- The exporter creates the destination folder as needed. If a filename is already taken, it tries `stoat_channel_2.txt`, `stoat_channel_3.txt`, and so on. The status message shows the filename it saved.
 
 The exporter keeps credentials in memory and uses the [Stoat API](https://developers.stoat.chat/developers/api/authentication/). **Sign out** revokes the session created by the desktop app. Closing the app also attempts to revoke that session.
