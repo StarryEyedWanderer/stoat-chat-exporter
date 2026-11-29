@@ -40,31 +40,48 @@ python3 stoat_export.py
 | **First / last message** | Paste a message link or message ID from the selected chat. Both endpoints are inclusive. Either endpoint can be blank. |
 | **All history** | The full history your session or bot can read. |
 
-## Export from the terminal
+## Standalone command-line edition
 
-Replace the placeholders with the relevant Stoat IDs or links. The terminal prompts for the token with input hidden. Add `--bot` when using a bot token for a channel or group chat the bot can read.
+Download [`stoat_export_cli.py`](stoat_export_cli.py) by itself. It needs Python 3.10 or newer and runs without a display or additional packages.
+
+```sh
+curl -fL -o stoat_export_cli.py https://raw.githubusercontent.com/StarryEyedWanderer/stoat-chat-exporter/main/stoat_export_cli.py
+python3 stoat_export_cli.py --help
+```
+
+Replace the placeholders with the relevant Stoat IDs or links. When run in a terminal, the CLI can prompt for a token with input hidden. Use `--sign-in` to enter your Stoat credentials interactively. The CLI attempts to close that session after the export.
 
 ```sh
 # Latest 100 messages from a server channel or group chat
-python3 stoat_export.py CHANNEL_ID --latest 100 -o channel.txt
+python3 stoat_export_cli.py CHANNEL_ID --latest 100 -o channel.txt
 
 # Latest 1,000 messages from an existing one-to-one DM
-python3 stoat_export.py --dm-user RECIPIENT_USER_ID --latest 1000 -o dm.txt
+python3 stoat_export_cli.py --dm-user RECIPIENT_USER_ID --sign-in --latest 1000 -o dm.txt
 
 # All messages on a given day, using UTC
-python3 stoat_export.py CHANNEL_ID --start-date 2026-11-13 --end-date 2026-11-13 --utc -o day.txt
+python3 stoat_export_cli.py CHANNEL_ID --start-date 2026-11-13 --end-date 2026-11-13 --utc -o day.txt
 
 # Save both formats and the attachment files
-python3 stoat_export.py CHANNEL_ID --latest 100 --format both --attachments download -o chat.txt
+python3 stoat_export_cli.py CHANNEL_ID --latest 100 --format both --attachments download -o chat.txt
 
 # Download only the attachment files into chat-files/
-python3 stoat_export.py CHANNEL_ID --latest 100 --contents attachments --attachments download -o chat-files
-
-# Show every option
-python3 stoat_export.py --help
+python3 stoat_export_cli.py CHANNEL_ID --latest 100 --contents attachments --attachments download -o chat-files
 ```
 
 Omit range flags to export all readable history. The defaults are `--format text`, `--contents both`, `--attachments references`, and the `exports/stoat_channel.txt` path.
+
+### Run from an agent or server
+
+Supply the token through a secret managed by the calling application. Set `STOAT_BOT_TOKEN` with `--bot`, or `STOAT_SESSION_TOKEN` for a user session. You can also pass `--token-file PATH` to read a token from a mounted secret file. A token file takes precedence over the environment. DM lookup by user ID requires a session token.
+
+```sh
+# With STOAT_BOT_TOKEN already set in the environment
+python3 stoat_export_cli.py CHANNEL_ID --bot --non-interactive --json --latest 100 -o exports/chat.txt
+```
+
+The command calls Stoat's API and writes files on the machine running it. With `--json`, stdout contains one result object with `ok`, `message_count`, `output_files`, `attachment_folder`, `attachment_count`, and `attachment_download_failures` on success. Look up the final paths in this result when a filename was already taken. On an error, the object contains `ok: false` and `error`. Progress goes to stderr.
+
+Exit codes are `0` for a completed export, `1` for an export failure, `2` for invalid arguments or missing credentials, and `130` for an interrupted export. If a server stops the process with SIGTERM, it cleans up and exits with `143`. A completed export can include failed attachment downloads. Check `attachment_download_failures` if your caller needs every file.
 
 ## Formats and attachments
 
