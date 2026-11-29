@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export Stoat channel or DM history to a UTF-8 text file. Run without arguments to open the app."""
+"""Export Stoat channel or DM history to text or HTML. Run without arguments to open the app."""
 
 from __future__ import annotations
 
@@ -13,19 +13,23 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from html import escape
 from http.client import HTTPException
+from itertools import count
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Event, Thread
 from urllib.error import HTTPError
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 API = "https://api.stoat.chat"
+FILE_API = "https://cdn.stoatusercontent.com"
 ULID_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 ULID = r"[0-7][0-9A-HJKMNP-TV-Z]{25}"
 DEFAULT_OUTPUT = Path("exports") / "stoat_channel.txt"
+FORMAT_CHOICES = {"Raw text": "text", "HTML": "html", "Both": "both"}
 SESSION_TOKEN = "X-Session-Token"
 BOT_TOKEN = "X-Bot-Token"
 SESSION_NAME = "Stoat Exporter"
@@ -46,6 +50,22 @@ class ExportRange:
     stop: str | None = None
     latest: int | None = None
     linked_channel: str | None = None
+
+
+@dataclass(frozen=True)
+class Attachment:
+    name: str
+    url: str | None
+    local_name: str | None = None
+    media_type: str = ""
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class SavedExport:
+    paths: tuple[Path, ...]
+    attachment_folder: Path | None
+    unavailable: int
 
 
 class ExportCancelled(Exception):
@@ -186,10 +206,12 @@ def latest_range(value):
 
 def output_path(value):
     value = value.strip()
-    output = (Path(value).expanduser() if value else DEFAULT_OUTPUT).absolute()
-    if output.is_dir():
+    if not value:
+        return DEFAULT_OUTPUT.absolute()
+    output = Path(value).expanduser()
+    if output.name in ("", "..") or value.endswith((os.sep, os.altsep or os.sep)):
         raise ValueError(f"{output} is a folder. Enter a filename.")
-    return output
+    return output.absolute()
 
 
 def open_output_folder(folder):
@@ -395,53 +417,365 @@ def author_name(message, users, nicknames):
     return nicknames.get(user_id) or users.get(user_id) or user_id
 
 
-def write_transcript(output, channel, messages, users, nicknames, cancel):
+def attachment_key(data):
+    return data.get("_id"), data["filename"]
+
+
+def attachment_url(identifier, filename):
+    if not isinstance(identifier, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", identifier):
+        return None
+    if filename in ("", ".", ".."):
+        return None
+    return f"{FILE_API}/attachments/{identifier}/{quote(filename, safe='')}"
+
+
+class AttachmentUnavailable(Exception):
+    pass
+
+
+def download_attachment(opener, url, destination, cancel):
+    request = Request(url, headers={"User-Agent": USER_AGENT})
+    for attempt in range(3):
+        check_cancelled(cancel)
+        try:
+            response = opener.open(request, timeout=30)
+        except HTTPError as error:
+            with error:
+                if error.code == 429 and attempt < 2:
+                    retry_after = error.headers.get("Retry-After", "")
+                    delay = int(retry_after) if re.fullmatch(r"[0-9]{1,6}", retry_after) else 5
+                    if cancel.wait(delay):
+                        raise ExportCancelled
+                    continue
+                raise AttachmentUnavailable(f"HTTP {error.code}") from error
+        except (OSError, HTTPException) as error:
+            raise AttachmentUnavailable("connection failed") from error
+
+        with response, destination.open("wb") as output:
+            received = 0
+            while True:
+                check_cancelled(cancel)
+                try:
+                    chunk = response.read(64 * 1024)
+                except (OSError, HTTPException) as error:
+                    raise AttachmentUnavailable("download interrupted") from error
+                if not chunk:
+                    break
+                output.write(chunk)
+                received += len(chunk)
+            expected = response.headers.get("Content-Length", "")
+            if expected.isdigit() and received != int(expected):
+                raise AttachmentUnavailable("incomplete download")
+            return response.headers.get_content_type()
+
+
+def prepare_attachments(messages, download_folder, report, cancel):
+    keys = dict.fromkeys(
+        attachment_key(data)
+        for message_id in sorted(messages)
+        for data in messages[message_id].get("attachments") or []
+    )
+    attachments = {}
+    opener = None
+    if download_folder is not None:
+        download_folder.mkdir()
+        opener = build_opener(NoRedirect())
+    for number, (identifier, filename) in enumerate(keys, 1):
+        check_cancelled(cancel)
+        url = attachment_url(identifier, filename)
+        if download_folder is None:
+            attachments[(identifier, filename)] = Attachment(filename, url)
+            continue
+        report(f"Downloading attachment {number:,} of {len(keys):,}...")
+        # Numbering separates duplicate filenames and keeps Windows device names harmless.
+        safe_name = Path(re.sub(r"[^\w. -]", "_", filename).strip(" .") or "attachment")
+        local_name = f"{number:04d}-{safe_name.stem[:50].rstrip(' .')}{safe_name.suffix[:10]}"
+        destination = download_folder / local_name
+        try:
+            if url is None:
+                raise AttachmentUnavailable("missing attachment reference")
+            media_type = download_attachment(opener, url, destination, cancel)
+        except AttachmentUnavailable as error:
+            destination.unlink(missing_ok=True)
+            attachments[(identifier, filename)] = Attachment(filename, url, error=str(error))
+        else:
+            attachments[(identifier, filename)] = Attachment(filename, url, local_name, media_type)
+    return attachments
+
+
+def write_text(stream, transcript, folder_name, cancel):
+    channel, messages, users, nicknames, attachments = transcript
+    stream.write(f"Stoat channel {channel} | {len(messages):,} messages | UTC\n\n")
+    for message_id in sorted(messages):
+        check_cancelled(cancel)
+        message = messages[message_id]
+        author = author_name(message, users, nicknames)
+        stream.write(f"[{message_time(message_id)}] {author}\n")
+        for reply_id in message.get("replies") or []:
+            target = messages.get(reply_id)
+            if target:
+                who = author_name(target, users, nicknames)
+                stream.write(f"  [reply to {who} at {message_time(reply_id)}]\n")
+            else:
+                stream.write(f"  [reply to message {reply_id}]\n")
+        if message.get("content"):
+            stream.write(f"{message['content']}\n")
+        if message.get("system"):
+            stream.write(f"[system: {message['system']['type']}]\n")
+        for data in message.get("attachments") or []:
+            attachment = attachments[attachment_key(data)]
+            stream.write(f"[attachment: {attachment.name}]\n")
+            if attachment.local_name:
+                stream.write(f"  {folder_name}/{attachment.local_name}\n")
+            elif attachment.url:
+                stream.write(f"  {attachment.url}\n")
+            if attachment.error:
+                stream.write(f"  [not downloaded: {attachment.error}]\n")
+        for embed in message.get("embeds") or []:
+            label = embed.get("url") or embed.get("title") or embed.get("type", "unknown")
+            stream.write(f"[embed: {label}]\n")
+        stream.write("\n")
+
+
+CHAT_STYLES = """
+:root {
+  color-scheme: dark;
+  font-family: system-ui, sans-serif;
+  --base: #1b242b;
+  --sidebar: #131c23;
+  --line: #354650;
+  --muted: #b0bfc8;
+  --accent: #8bdac1;
+  background: var(--base);
+  color: #e8f0f3;
+}
+* { box-sizing: border-box; }
+body { margin: 0; height: 100vh; height: 100dvh; display: grid; grid-template-columns: 236px minmax(0, 1fr); }
+a { color: var(--accent); }
+a:focus-visible, main:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+aside { background: var(--sidebar); border-right: 1px solid var(--line); padding: 26px 20px; }
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 700; }
+.mark { border-radius: 9px; padding: 6px 10px; color: #112e29; background: var(--accent); }
+.channel { margin-top: 36px; background: #21333a; padding: 11px 12px; border-radius: 8px; font-weight: 650; }
+dl { margin: 24px 0; font-size: .875rem; }
+dt { color: var(--muted); margin-top: 14px; }
+dd { margin: 5px 0 0; overflow-wrap: anywhere; }
+code { font-family: ui-monospace, monospace; font-size: .75rem; }
+.chat { min-width: 0; min-height: 0; display: grid; grid-template-rows: auto minmax(0, 1fr); }
+.toolbar {
+  display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between;
+  gap: 8px 20px; padding: 14px 26px; border-bottom: 1px solid var(--line); background: #202c34;
+}
+.toolbar h1 { margin: 0; font-size: 1.08rem; }
+.toolbar p { margin: 5px 0 0; font-size: .82rem; color: var(--muted); }
+nav { display: flex; gap: 8px; }
+nav a { border: 1px solid #49616d; border-radius: 6px; padding: 5px 11px; font-size: .85rem; text-decoration: none; }
+nav a:hover { background: #314752; }
+main { overflow: auto; scrollbar-color: #66808c var(--base); outline-offset: -2px; }
+.log { max-width: 1080px; margin: 0 auto; padding: 12px 24px 24px; }
+.day {
+  display: flex; align-items: center; gap: 12px; margin: 18px 0 12px;
+  font-size: .81rem; font-weight: 650; color: var(--muted);
+}
+.day::before, .day::after { content: ""; flex: 1; border-top: 1px solid var(--line); }
+.message { display: grid; grid-template-columns: 52px minmax(0, 1fr); gap: 12px; padding: 3px 8px; scroll-margin: 10px; }
+.message.group { margin-top: 11px; padding-top: 7px; }
+.message:hover { background: #202d35; border-radius: 7px; }
+.message:target { outline: 1px solid var(--accent); border-radius: 7px; background: #243c40; }
+.avatar {
+  width: 38px; height: 38px; margin-left: 6px; display: grid; place-items: center; border-radius: 50%;
+  background: #344d69; color: #eff8ff; font-size: .83rem; font-weight: 700; user-select: none;
+}
+.avatar.c1 { background: #356054; } .avatar.c2 { background: #694a65; } .avatar.c3 { background: #6b5140; }
+.body { min-width: 0; overflow-wrap: anywhere; }
+.sender { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px 10px; margin: 0 0 3px; }
+time, .row-time, .note { color: var(--muted); font-size: .78rem; }
+.row-time { padding-top: 4px; text-align: center; }
+.text { margin: 0; white-space: pre-wrap; line-height: 1.48; }
+.reply { border-left: 2px solid #526e78; margin: 3px 0 5px; padding-left: 8px; color: var(--muted); font-size: .84rem; }
+.attachment { width: fit-content; max-width: 100%; margin: 7px 0 4px; }
+.attachment a { display: inline-block; border: 1px solid var(--line); background: #23343d; border-radius: 7px; padding: 6px 10px; text-decoration: none; }
+.attachment a:hover { border-color: var(--accent); }
+.attachment img, .attachment video { display: block; width: auto; max-width: 100%; max-height: 360px; border-radius: 7px; margin-bottom: 5px; }
+.attachment audio { display: block; max-width: 100%; margin-bottom: 5px; }
+.note { margin: 4px 0; }
+.empty { color: var(--muted); text-align: center; margin: 60px 0; }
+@media (max-width: 650px) {
+  body { grid-template-columns: minmax(0, 1fr); }
+  aside { display: none; }
+  .toolbar { padding: 11px 14px; }
+  .log { padding-inline: 8px; }
+  .message { grid-template-columns: 42px minmax(0, 1fr); gap: 8px; padding-inline: 4px; }
+  .avatar { margin-left: 1px; width: 34px; height: 34px; }
+}
+"""
+
+IMAGE_PREVIEWS = {"image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"}
+VIDEO_PREVIEWS = {"video/mp4", "video/webm"}
+AUDIO_PREVIEWS = {"audio/mpeg", "audio/mp4", "audio/ogg", "audio/wav", "audio/webm"}
+
+
+def write_html_attachment(stream, attachment, folder_name):
+    name = escape(attachment.name)
+    stream.write('<div class="attachment">')
+    if attachment.local_name:
+        path = f"{quote(folder_name, safe='')}/{quote(attachment.local_name, safe='')}"
+        if attachment.media_type in IMAGE_PREVIEWS:
+            stream.write(f'<img src="{path}" alt="{name}" loading="lazy">')
+        elif attachment.media_type in VIDEO_PREVIEWS:
+            stream.write(f'<video controls preload="none" src="{path}"></video>')
+        elif attachment.media_type in AUDIO_PREVIEWS:
+            stream.write(f'<audio controls preload="none" src="{path}"></audio>')
+        stream.write(f'<a href="{path}" download>{name}</a>')
+    elif attachment.url:
+        stream.write(f'<a href="{escape(attachment.url)}" rel="noreferrer">Original file · {name}</a>')
+    else:
+        stream.write(f'<span class="note">Attachment · {name}</span>')
+    if attachment.error:
+        stream.write(f'<p class="note">Download unavailable · {escape(attachment.error)}</p>')
+    stream.write("</div>\n")
+
+
+def write_html(stream, transcript, folder_name, cancel):
+    channel, messages, users, nicknames, attachments = transcript
+    stream.write(f"""<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src 'self' file:; media-src 'self' file:; base-uri 'none'; form-action 'none'">
+<title>Chat transcript · Stoat Exporter</title>
+<style>{CHAT_STYLES}</style>
+</head><body>
+<aside aria-label="Export details">
+  <div class="brand"><span class="mark" aria-hidden="true">#</span> Stoat Exporter</div>
+  <div class="channel">Chat transcript</div>
+  <dl><dt>Channel ID</dt><dd><code>{escape(channel)}</code></dd>
+      <dt>Attachments</dt><dd>{len(attachments):,} unique references</dd></dl>
+</aside>
+<div class="chat">
+  <header class="toolbar">
+    <div><h1>Chat history</h1><p>{len(messages):,} messages · UTC</p></div>
+    <nav aria-label="Jump through the transcript">
+      <a href="#first">First</a><a href="#latest">Latest</a>
+    </nav>
+  </header>
+  <main tabindex="0" aria-label="Scrollable messages"><div class="log" id="first">
+""")
+    if not messages:
+        stream.write('<p class="empty">No messages in this export.</p>\n')
+    previous_author = None
+    previous_time = None
+    for message_id in sorted(messages):
+        check_cancelled(cancel)
+        message = messages[message_id]
+        stamp = datetime.fromisoformat(message_time(message_id))
+        same_day = previous_time is not None and stamp.date() == previous_time.date()
+        if not same_day:
+            day_label = stamp.strftime("%a, %b %d, %Y")
+            stream.write(f'<h2 class="day">{day_label}</h2>\n')
+        author = author_name(message, users, nicknames)
+        group = (
+            not same_day or message["author"] != previous_author
+            or stamp - previous_time > timedelta(minutes=5) or message.get("replies")
+        )
+        previous_author, previous_time = message["author"], stamp
+        timestamp = f'<time datetime="{stamp.isoformat()}" title="{stamp.isoformat()}">{stamp:%H:%M}</time>'
+        css_class = "message group" if group else "message"
+        stream.write(f'<article class="{css_class}" id="message-{escape(message_id)}">')
+        if group:
+            initials = "".join(word[0] for word in author.split()[:2]).upper() or "?"
+            color = sum(map(ord, message["author"])) % 4
+            stream.write(f'<div class="avatar c{color}" aria-hidden="true">{escape(initials)}</div>')
+            stream.write(f'<div class="body"><div class="sender"><strong>{escape(author)}</strong>{timestamp}</div>')
+        else:
+            stream.write(f'<div class="row-time">{timestamp}</div><div class="body">')
+        for reply_id in message.get("replies") or []:
+            target = messages.get(reply_id)
+            if target:
+                who = escape(author_name(target, users, nicknames))
+                stream.write(f'<div class="reply">Reply to <a href="#message-{escape(reply_id)}">{who}</a></div>')
+            else:
+                stream.write(f'<div class="reply">Reply to message {escape(reply_id)}</div>')
+        if message.get("content"):
+            stream.write(f'<p class="text">{escape(message["content"])}</p>')
+        if message.get("system"):
+            stream.write(f'<p class="note">System · {escape(message["system"]["type"])}</p>')
+        for data in message.get("attachments") or []:
+            write_html_attachment(stream, attachments[attachment_key(data)], folder_name)
+        for embed in message.get("embeds") or []:
+            label = embed.get("url") or embed.get("title") or embed.get("type", "unknown")
+            stream.write(f'<p class="note">Embed · {escape(label)}</p>')
+        stream.write("</div></article>\n")
+    stream.write('<div id="latest"></div></div></main></div></body></html>\n')
+
+
+def install_export(documents, attachment_source, attachment_folder, cancel):
+    """Publish a complete export without replacing another file or folder."""
+    linked = []
+    folder_created = False
+    try:
+        if attachment_folder is not None:
+            attachment_folder.mkdir(mode=0o700)
+            folder_created = True
+            documents = [
+                (source, attachment_folder / source.name) for source in attachment_source.iterdir()
+            ] + documents
+        for source, destination in documents:
+            check_cancelled(cancel)
+            os.link(source, destination)
+            linked.append(destination)
+    except BaseException:
+        for path in reversed(linked):
+            path.unlink(missing_ok=True)
+        if folder_created:
+            attachment_folder.rmdir()
+        raise
+
+
+def write_export(output, channel, messages, users, nicknames, report, cancel, *, export_format, download):
     check_cancelled(cancel)
     output.parent.mkdir(parents=True, exist_ok=True)
-    temp = tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=output.parent, prefix=".stoat-export-", delete=False
-    )
-    try:
-        with temp:
-            temp.write(f"Stoat channel {channel} | {len(messages):,} messages | UTC\n\n")
-            for message_id in sorted(messages):
-                check_cancelled(cancel)
-                message = messages[message_id]
-                author = author_name(message, users, nicknames)
-                temp.write(f"[{message_time(message_id)}] {author}\n")
-                for reply_id in message.get("replies") or []:
-                    target = messages.get(reply_id)
-                    if target:
-                        who = author_name(target, users, nicknames)
-                        temp.write(f"  [reply to {who} at {message_time(reply_id)}]\n")
-                    else:
-                        temp.write(f"  [reply to message {reply_id}]\n")
-                if message.get("content"):
-                    temp.write(f"{message['content']}\n")
-                if message.get("system"):
-                    temp.write(f"[system: {message['system']['type']}]\n")
-                for attachment in message.get("attachments") or []:
-                    temp.write(f"[attachment: {attachment['filename']}]\n")
-                for embed in message.get("embeds") or []:
-                    label = embed.get("url") or embed.get("title") or embed.get("type", "unknown")
-                    temp.write(f"[embed: {label}]\n")
-                temp.write("\n")
-        destination = output
-        number = 1
-        while True:
+    text_suffix = output.suffix
+    if not text_suffix or text_suffix.lower() in (".html", ".htm"):
+        text_suffix = ".txt"
+    writers = {
+        "text": [(text_suffix, write_text)],
+        "html": [(".html", write_html)],
+        "both": [(".txt", write_text), (".html", write_html)],
+    }[export_format]
+    with tempfile.TemporaryDirectory(prefix=".stoat-export-", dir=output.parent) as directory:
+        staging = Path(directory)
+        attachment_source = staging / "attachments" if download else None
+        attachments = prepare_attachments(messages, attachment_source, report, cancel)
+        transcript = channel, messages, users, nicknames, attachments
+        unavailable = sum(attachment.error is not None for attachment in attachments.values())
+        report("Writing transcript...")
+        for number in count(1):
             check_cancelled(cancel)
+            stem = output.stem if number == 1 else f"{output.stem}_{number}"
+            paths = tuple(output.with_name(stem + suffix) for suffix, _ in writers)
+            folder = output.with_name(stem) if download else None
+            targets = (*paths, folder) if folder is not None else paths
+            if any(os.path.lexists(path) for path in targets):
+                continue
+            documents = []
+            for index, ((_, writer), path) in enumerate(zip(writers, paths)):
+                source = staging / f"transcript-{index}"
+                with source.open("w", encoding="utf-8") as stream:
+                    writer(stream, transcript, stem, cancel)
+                source.chmod(0o600)
+                documents.append((source, path))
             try:
-                os.link(temp.name, destination)
+                install_export(documents, attachment_source, folder, cancel)
             except FileExistsError:
-                number += 1
-                destination = output.with_name(f"{output.stem}_{number}{output.suffix}")
-            else:
-                return destination
-    finally:
-        os.unlink(temp.name)
+                continue
+            return SavedExport(paths, folder, unavailable)
 
 
-def export(channel, token, token_header, selection, output, report, cancel, *, dm_user=None):
+def export(
+    channel, token, token_header, selection, output, report, cancel, *,
+    dm_user=None, export_format="text", download=False,
+):
     if dm_user is not None:
         if token_header != SESSION_TOKEN:
             raise RuntimeError("Looking up a DM by user ID requires a Stoat session token.")
@@ -452,9 +786,11 @@ def export(channel, token, token_header, selection, output, report, cancel, *, d
     messages, users, nicknames = fetch_history(
         channel, token, token_header, selection, report, cancel
     )
-    report("Writing transcript...")
-    saved_path = write_transcript(output, channel, messages, users, nicknames, cancel)
-    return len(messages), saved_path
+    saved = write_export(
+        output, channel, messages, users, nicknames, report, cancel,
+        export_format=export_format, download=download,
+    )
+    return len(messages), saved
 
 
 def export_error(error):
@@ -627,10 +963,10 @@ def launch_gui():
         controls.append((field, enabled_when))
         return field
 
-    def choice_row(frame, row, label, variable, choices, enabled_when=None):
-        field_label(frame, row, label, enabled_when)
+    def choice_row(frame, row, label, variable, choices, enabled_when=None, *, column=0, columnspan=2):
+        field_label(frame, row, label, enabled_when, column)
         group, buttons = choice_buttons(frame, variable, choices, card_surface=True)
-        group.grid(row=row, column=1, columnspan=2, sticky="w", pady=2)
+        group.grid(row=row, column=column + 1, columnspan=columnspan, sticky="w", pady=2)
         controls.extend((button, enabled_when) for button in buttons.values())
         return buttons
 
@@ -717,19 +1053,29 @@ def launch_gui():
         controls.append((widget, enabled_when))
 
     destination = card(3, "Output")
-    output_value = tk.StringVar(value=str(DEFAULT_OUTPUT))
-    entry(destination, 1, "Text file", output_value)
+    output_options = ttk.Frame(destination, style="Card.TFrame")
+    output_options.grid(row=1, column=0, columnspan=3, sticky="w")
+    output_format = tk.StringVar(value="Raw text")
+    attachment_mode = tk.StringVar(value="References only")
+    choice_row(output_options, 0, "Format", output_format, FORMAT_CHOICES, columnspan=1)
+    choice_row(output_options, 0, "Attachments", attachment_mode, ("References only", "Download files"),
+               column=2, columnspan=1)
+    output_value = tk.StringVar(value=str(DEFAULT_OUTPUT.with_suffix("")))
+    entry(destination, 2, "Output path", output_value)
 
     def browse():
         try:
             current = output_path(output_value.get())
         except (OSError, RuntimeError, ValueError):
             current = DEFAULT_OUTPUT.absolute()
+        html_only = output_format.get() == "HTML"
+        suffix = ".html" if html_only else ".txt"
+        format_type = ("HTML transcript", "*.html") if html_only else ("Text transcript", "*.txt")
         chosen = filedialog.asksaveasfilename(
-            parent=root, title="Save Stoat transcript", initialfile=current.name,
+            parent=root, title="Save Stoat transcript", initialfile=current.with_suffix(suffix).name,
             initialdir=current.parent if current.parent.is_dir() else Path.cwd(),
-            defaultextension=".txt",
-            filetypes=(("Text files", "*.txt"), ("All files", "*")), confirmoverwrite=False,
+            defaultextension=suffix,
+            filetypes=(format_type, ("All files", "*")), confirmoverwrite=False,
         )
         if chosen:
             output_value.set(chosen)
@@ -754,7 +1100,7 @@ def launch_gui():
             root.after(150, check_folder_opener)
 
     output_actions = ttk.Frame(destination, style="Card.TFrame")
-    output_actions.grid(row=1, column=2, padx=(9, 0))
+    output_actions.grid(row=2, column=2, padx=(9, 0))
     browse_button = ttk.Button(output_actions, text="Browse", command=browse)
     browse_button.grid(row=0, column=0, padx=(0, 5))
     controls.append((browse_button, None))
@@ -823,11 +1169,12 @@ def launch_gui():
         else:
             root.destroy()
 
-    def run_export(channel, recipient, token, token_header, selection, output, signal):
+    def run_export(channel, recipient, token, token_header, selection, output, format_name, download, signal):
         try:
             result = export(
                 channel, token, token_header, selection, output,
                 lambda message: events.put(("progress", message)), signal, dm_user=recipient,
+                export_format=format_name, download=download,
             )
         except ExportCancelled:
             events.put(("cancelled", None))
@@ -905,9 +1252,19 @@ def launch_gui():
                 return
             set_running(False)
             if kind == "saved":
-                total, saved_path = payload
+                total, saved = payload
                 noun = "message" if total == 1 else "messages"
-                status.set(f"Saved {total:,} {noun} to {saved_path.name}")
+                if len(saved.paths) == 1:
+                    status.set(f"Saved {total:,} {noun} to {saved.paths[0].name}")
+                else:
+                    status.set(f"Saved {total:,} {noun} as .txt and .html")
+                if saved.unavailable:
+                    messagebox.showwarning(
+                        "Some attachments were unavailable",
+                        f"Saved the transcript. {saved.unavailable:,} attachment downloads failed. "
+                        "The transcript includes their references and errors.",
+                        parent=root,
+                    )
             elif kind == "error":
                 status.set("Export failed")
                 messagebox.showerror("Export failed", payload, parent=root)
@@ -967,6 +1324,7 @@ def launch_gui():
         bot_visible.set(False)
         start_task(
             "Connecting to Stoat...", run_export, channel, recipient, token, token_header, selection, output,
+            FORMAT_CHOICES[output_format.get()], attachment_mode.get() == "Download files",
             can_cancel=True,
         )
 
@@ -1001,7 +1359,11 @@ def main(argv=None):
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("channel", nargs="?", type=channel_id, help="Stoat channel or DM link or ID")
     target.add_argument("--dm-user", type=user_id, metavar="USER_ID", help="find an existing one-to-one DM by recipient user ID")
-    parser.add_argument("-o", "--output", default="", help=f"output text file (default: {DEFAULT_OUTPUT})")
+    parser.add_argument("-o", "--output", default="", help=f"output path (default: {DEFAULT_OUTPUT})")
+    parser.add_argument("--format", choices=tuple(FORMAT_CHOICES.values()), default="text",
+                        help="output format (default: text)")
+    parser.add_argument("--attachments", choices=("references", "download"), default="references",
+                        help="keep attachment links or download the files (default: references)")
     parser.add_argument("--bot", action="store_true", help="prompt for a bot token instead")
     parser.add_argument("--latest", metavar="N", help="export the most recent N messages")
     parser.add_argument("--start-date", help="inclusive start, YYYY-MM-DD or 'YYYY-MM-DD HH:MM'")
@@ -1037,9 +1399,10 @@ def main(argv=None):
             token = validate_token(getpass.getpass(f"Stoat {token_header} (hidden): "))
         except ValueError as error:
             parser.error(str(error))
-        total, saved_path = export(
+        total, saved = export(
             args.channel, token, token_header, selection, output,
             lambda message: print(message, file=sys.stderr), Event(), dm_user=args.dm_user,
+            export_format=args.format, download=args.attachments == "download",
         )
     except EXPORT_ERRORS as error:
         print(f"Export failed: {export_error(error)}", file=sys.stderr)
@@ -1047,7 +1410,11 @@ def main(argv=None):
     except (EOFError, KeyboardInterrupt):
         print("\nExport cancelled.", file=sys.stderr)
         return 130
-    print(f"Saved {total:,} messages to {saved_path}")
+    print(f"Saved {total:,} messages to: {', '.join(str(path) for path in saved.paths)}")
+    if saved.attachment_folder:
+        print(f"Attachment folder: {saved.attachment_folder}")
+    if saved.unavailable:
+        print(f"{saved.unavailable:,} attachment downloads failed. See the transcript for details.", file=sys.stderr)
     return 0
 
 
