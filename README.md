@@ -31,7 +31,7 @@ python3 stoat_export.py
    - **Server channel or group DM** — Select **Channel or chat link** and paste its chat link or channel ID.
    - **One-to-one DM** — In Stoat, right-click the other person and select **Copy User ID**. In the exporter, select **Direct message** and paste it into **Recipient user ID**. The exporter finds the existing conversation for the signed-in account.
 2. Click **Sign in to Stoat**, enter your email and password, and complete two-factor verification if prompted. This fills the masked **Session token** field. To paste a token manually, click **Session** or **Bot** and use its field. Choosing **Direct message** selects **Session** automatically.
-3. Click a message range button. In **Output**, choose **Raw text**, **HTML**, or **Both**, and choose **References only** or **Download files**. Then click **Export messages**. Leave **Output path** blank to save under `exports/stoat_channel` in the directory you run the exporter from, or use **Browse** to save elsewhere. Click **Open output folder** to open the destination in your file manager.
+3. Click a message range button. In **Output**, choose a **Format** and select **Text**, **Attachments**, or **Both** under **Contents**. When attachments are included, choose **References only** or **Download files**. Then click **Export messages**. Leave **Output path** blank to save under `exports/stoat_channel` in the directory you run the exporter from, or use **Browse** to save elsewhere. Click **Open output folder** to open the destination in your file manager.
 
 | Range | What it exports |
 | --- | --- |
@@ -57,17 +57,22 @@ python3 stoat_export.py CHANNEL_ID --start-date 2026-11-13 --end-date 2026-11-13
 # Save both formats and the attachment files
 python3 stoat_export.py CHANNEL_ID --latest 100 --format both --attachments download -o chat.txt
 
+# Download only the attachment files into chat-files/
+python3 stoat_export.py CHANNEL_ID --latest 100 --contents attachments --attachments download -o chat-files
+
 # Show every option
 python3 stoat_export.py --help
 ```
 
-Omit range flags to export all readable history. The defaults are `--format text`, `--attachments references`, and the `exports/stoat_channel.txt` path.
+Omit range flags to export all readable history. The defaults are `--format text`, `--contents both`, `--attachments references`, and the `exports/stoat_channel.txt` path.
 
 ## Formats and attachments
 
 - **Raw text** saves a plain `.txt` transcript. **HTML** saves a scrollable `.html` transcript with a fixed header, date dividers, grouped messages, and links between replies and their original messages. Open the HTML in any browser. **Both** saves the two files side by side.
-- **References only** records attachment names and original Stoat links when available. Opening an original file link requires an internet connection. Treat attachment links as part of the private transcript.
-- **Download files** saves attachments in a sibling folder with the same name stem. For example, `chat.txt` and `chat.html` use `chat/`. Keep the folder beside the HTML for offline attachment links and supported image, audio, and video previews. The exporter keeps the transcript and notes any failed downloads.
+- **Text** under **Contents** saves the conversation and disables the attachment options. **Both** saves the conversation with the selected attachment option.
+- **Attachments** under **Contents** limits the export to attachments. **References only** writes a list of attachment names and original Stoat links in the selected format. **Download files** saves the files alone and disables **Format**.
+- Opening an original file link requires an internet connection. Treat attachment links as part of the private export.
+- Downloaded attachments go in a folder with the same name stem. For example, `chat.txt` and `chat.html` use `chat/`. Keep the folder beside the HTML for offline attachment links and supported media previews. The exporter reports failed downloads and records the details when saving a transcript.
 
 ## Output and troubleshooting
 
