@@ -963,10 +963,10 @@ def launch_gui():
         controls.append((field, enabled_when))
         return field
 
-    def choice_row(frame, row, label, variable, choices, enabled_when=None, *, column=0, columnspan=2):
-        field_label(frame, row, label, enabled_when, column)
+    def choice_row(frame, row, label, variable, choices, enabled_when=None):
+        field_label(frame, row, label, enabled_when)
         group, buttons = choice_buttons(frame, variable, choices, card_surface=True)
-        group.grid(row=row, column=column + 1, columnspan=columnspan, sticky="w", pady=2)
+        group.grid(row=row, column=1, columnspan=2, sticky="w", pady=2)
         controls.extend((button, enabled_when) for button in buttons.values())
         return buttons
 
@@ -1053,15 +1053,12 @@ def launch_gui():
         controls.append((widget, enabled_when))
 
     destination = card(3, "Output")
-    output_options = ttk.Frame(destination, style="Card.TFrame")
-    output_options.grid(row=1, column=0, columnspan=3, sticky="w")
     output_format = tk.StringVar(value="Raw text")
     attachment_mode = tk.StringVar(value="References only")
-    choice_row(output_options, 0, "Format", output_format, FORMAT_CHOICES, columnspan=1)
-    choice_row(output_options, 0, "Attachments", attachment_mode, ("References only", "Download files"),
-               column=2, columnspan=1)
+    choice_row(destination, 1, "Format", output_format, FORMAT_CHOICES)
+    choice_row(destination, 2, "Attachments", attachment_mode, ("References only", "Download files"))
     output_value = tk.StringVar(value=str(DEFAULT_OUTPUT.with_suffix("")))
-    entry(destination, 2, "Output path", output_value)
+    entry(destination, 3, "Output path", output_value)
 
     def browse():
         try:
@@ -1100,7 +1097,7 @@ def launch_gui():
             root.after(150, check_folder_opener)
 
     output_actions = ttk.Frame(destination, style="Card.TFrame")
-    output_actions.grid(row=2, column=2, padx=(9, 0))
+    output_actions.grid(row=3, column=2, padx=(9, 0))
     browse_button = ttk.Button(output_actions, text="Browse", command=browse)
     browse_button.grid(row=0, column=0, padx=(0, 5))
     controls.append((browse_button, None))
