@@ -8,6 +8,7 @@ import getpass
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass, field
@@ -24,7 +25,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 API = "https://api.stoat.chat"
 ULID_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 ULID = r"[0-7][0-9A-HJKMNP-TV-Z]{25}"
-DEFAULT_OUTPUT = "stoat_channel.txt"
+DEFAULT_OUTPUT = Path("exports") / "stoat_channel.txt"
 SESSION_TOKEN = "X-Session-Token"
 BOT_TOKEN = "X-Bot-Token"
 SESSION_NAME = "Stoat Exporter"
@@ -184,14 +185,22 @@ def latest_range(value):
 
 
 def output_path(value):
-    if not value.strip():
-        raise ValueError("Choose a destination for the text file.")
-    output = Path(value.strip()).expanduser()
-    if output.exists() or output.is_symlink():
-        raise ValueError(f"{output} already exists. Choose a different file.")
-    if not output.parent.is_dir():
-        raise ValueError(f"Output directory does not exist: {output.parent}")
+    value = value.strip()
+    output = (Path(value).expanduser() if value else DEFAULT_OUTPUT).absolute()
+    if output.is_dir():
+        raise ValueError(f"{output} is a folder. Enter a filename.")
     return output
+
+
+def open_output_folder(folder):
+    folder.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        os.startfile(folder)
+        return None
+    launcher = "open" if sys.platform == "darwin" else "xdg-open"
+    return subprocess.Popen(
+        [launcher, str(folder)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
 
 
 def validate_token(value):
@@ -388,6 +397,7 @@ def author_name(message, users, nicknames):
 
 def write_transcript(output, channel, messages, users, nicknames, cancel):
     check_cancelled(cancel)
+    output.parent.mkdir(parents=True, exist_ok=True)
     temp = tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", dir=output.parent, prefix=".stoat-export-", delete=False
     )
@@ -416,11 +426,17 @@ def write_transcript(output, channel, messages, users, nicknames, cancel):
                     label = embed.get("url") or embed.get("title") or embed.get("type", "unknown")
                     temp.write(f"[embed: {label}]\n")
                 temp.write("\n")
-        check_cancelled(cancel)
-        try:
-            os.link(temp.name, output)
-        except FileExistsError:
-            raise RuntimeError(f"{output} already exists. Choose a different file.") from None
+        destination = output
+        number = 1
+        while True:
+            check_cancelled(cancel)
+            try:
+                os.link(temp.name, destination)
+            except FileExistsError:
+                number += 1
+                destination = output.with_name(f"{output.stem}_{number}{output.suffix}")
+            else:
+                return destination
     finally:
         os.unlink(temp.name)
 
@@ -437,8 +453,8 @@ def export(channel, token, token_header, selection, output, report, cancel, *, d
         channel, token, token_header, selection, report, cancel
     )
     report("Writing transcript...")
-    write_transcript(output, channel, messages, users, nicknames, cancel)
-    return len(messages)
+    saved_path = write_transcript(output, channel, messages, users, nicknames, cancel)
+    return len(messages), saved_path
 
 
 def export_error(error):
@@ -679,25 +695,48 @@ def launch_gui():
     mode_field.bind("<<ComboboxSelected>>", show_range)
 
     destination = card(3, "Output")
-    output_value = tk.StringVar(value=DEFAULT_OUTPUT)
+    output_value = tk.StringVar(value=str(DEFAULT_OUTPUT))
     entry(destination, 1, "Text file", output_value)
 
     def browse():
         try:
-            current = Path(output_value.get().strip() or DEFAULT_OUTPUT).expanduser()
-        except RuntimeError:
-            current = Path(DEFAULT_OUTPUT)
+            current = output_path(output_value.get())
+        except (OSError, RuntimeError, ValueError):
+            current = DEFAULT_OUTPUT.absolute()
         chosen = filedialog.asksaveasfilename(
             parent=root, title="Save Stoat transcript", initialfile=current.name,
-            initialdir=current.parent, defaultextension=".txt",
+            initialdir=current.parent if current.parent.is_dir() else Path.cwd(),
+            defaultextension=".txt",
             filetypes=(("Text files", "*.txt"), ("All files", "*")), confirmoverwrite=False,
         )
         if chosen:
             output_value.set(chosen)
 
+    def show_output_folder():
+        title = "Could not open output folder"
+        try:
+            folder = output_path(output_value.get()).parent
+            process = open_output_folder(folder)
+        except (OSError, RuntimeError, ValueError) as error:
+            messagebox.showerror(title, str(error), parent=root)
+            return
+
+        def check_folder_opener():
+            result = process.poll()
+            if result is None:
+                root.after(1000, check_folder_opener)
+            elif result != 0:
+                messagebox.showerror(title, f"Open this folder in your file manager:\n\n{folder}", parent=root)
+
+        if process is not None:
+            root.after(150, check_folder_opener)
+
     browse_button = ttk.Button(destination, text="Browse", command=browse)
     browse_button.grid(row=1, column=2, padx=(10, 0))
     controls.append((browse_button, "normal"))
+    folder_button = ttk.Button(destination, text="Open output folder", command=show_output_folder)
+    folder_button.grid(row=2, column=1, sticky="w", pady=(4, 0))
+    controls.append((folder_button, "normal"))
 
     footer = ttk.Frame(outer)
     footer.grid(row=4, column=0, sticky="ew")
@@ -749,7 +788,7 @@ def launch_gui():
 
     def run_export(channel, recipient, token, token_header, selection, output, signal):
         try:
-            total = export(
+            result = export(
                 channel, token, token_header, selection, output,
                 lambda message: events.put(("progress", message)), signal, dm_user=recipient,
             )
@@ -761,7 +800,7 @@ def launch_gui():
             else:
                 events.put(("error", export_error(error)))
         else:
-            events.put(("saved", total))
+            events.put(("saved", result))
 
     def run_sign_in(credentials, _signal):
         try:
@@ -829,11 +868,9 @@ def launch_gui():
                 return
             set_running(False)
             if kind == "saved":
-                if payload:
-                    noun = "message" if payload == 1 else "messages"
-                    status.set(f"Saved {payload:,} {noun}")
-                else:
-                    status.set("No matching messages. Saved an empty transcript.")
+                total, saved_path = payload
+                noun = "message" if total == 1 else "messages"
+                status.set(f"Saved {total:,} {noun} to {saved_path.name}")
             elif kind == "error":
                 status.set("Export failed")
                 messagebox.showerror("Export failed", payload, parent=root)
@@ -879,7 +916,7 @@ def launch_gui():
             else:
                 channel = channel_id(target_value.get())
             token = validate_token(token_value.get())
-            output = output_path(output_value.get()).absolute()
+            output = output_path(output_value.get())
             if mode.get() == latest_mode:
                 selection = latest_range(count.get())
             elif mode.get() == date_mode:
@@ -924,7 +961,7 @@ def main(argv=None):
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("channel", nargs="?", type=channel_id, help="Stoat channel or DM link or ID")
     target.add_argument("--dm-user", type=user_id, metavar="USER_ID", help="find an existing one-to-one DM by recipient user ID")
-    parser.add_argument("-o", "--output", default=DEFAULT_OUTPUT, help="output text file")
+    parser.add_argument("-o", "--output", default="", help=f"output text file (default: {DEFAULT_OUTPUT})")
     parser.add_argument("--bot", action="store_true", help="prompt for a bot token instead")
     parser.add_argument("--latest", metavar="N", help="export the most recent N messages")
     parser.add_argument("--start-date", help="inclusive start, YYYY-MM-DD or 'YYYY-MM-DD HH:MM'")
@@ -960,7 +997,7 @@ def main(argv=None):
             token = validate_token(getpass.getpass(f"Stoat {token_header} (hidden): "))
         except ValueError as error:
             parser.error(str(error))
-        total = export(
+        total, saved_path = export(
             args.channel, token, token_header, selection, output,
             lambda message: print(message, file=sys.stderr), Event(), dm_user=args.dm_user,
         )
@@ -970,7 +1007,7 @@ def main(argv=None):
     except (EOFError, KeyboardInterrupt):
         print("\nExport cancelled.", file=sys.stderr)
         return 130
-    print(f"Saved {total:,} messages to {output}")
+    print(f"Saved {total:,} messages to {saved_path}")
     return 0
 
 
