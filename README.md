@@ -17,11 +17,11 @@ cd stoat-chat-exporter
 python3 stoat_export.py
 ```
 
-1. Under **Chat type**, choose the conversation you want to export:
+1. Under **Chat type**, click the button for the conversation you want to export:
    - **Server channel or group DM** — Select **Channel or chat link** and paste its chat link or channel ID.
    - **One-to-one DM** — In Stoat, right-click the other person and select **Copy User ID**. In the exporter, select **Direct message** and paste it into **Recipient user ID**. The exporter finds the existing conversation for the signed-in account.
-2. Click **Sign in to Stoat**, enter your email and password, and complete two-factor verification if prompted. This fills the masked token field. You can also paste a **Session** or **Bot** token manually. Looking up a DM by user ID requires a session token.
-3. Choose the message range and click **Export messages**. The default is `exports/stoat_channel.txt` in the directory you run the exporter from. Leave **Text file** blank to use that default, or use **Browse** to save elsewhere. Click **Open output folder** to open the destination in your file manager.
+2. Click **Sign in to Stoat**, enter your email and password, and complete two-factor verification if prompted. This fills the masked **Session token** field. To paste a token manually, click **Session** or **Bot** and use its field. Choosing **Direct message** selects **Session** automatically.
+3. Click a message range button and then click **Export messages**. The selected buttons are highlighted and fields that do not apply are grayed out. The default is `exports/stoat_channel.txt` in the directory you run the exporter from. Leave **Text file** blank to use that default, or use **Browse** to save elsewhere. Click **Open output folder** to open the destination in your file manager.
 
 | Range | What it exports |
 | --- | --- |
