@@ -1,0 +1,30 @@
+name: Bug report
+description: Report a reproducible problem with Stoat Exporter.
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Treat GitHub issues as public. Use synthetic messages or redacted examples.
+        Keep passwords, tokens, private transcripts, personal identifiers, and security vulnerabilities out of the report.
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include desktop or CLI, the chat type, and the export range.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual results
+      description: Include the sanitized error message if one appeared.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Operating system and Python version
+      placeholder: openSUSE Tumbleweed, Python 3.13
+    validations:
+      required: true

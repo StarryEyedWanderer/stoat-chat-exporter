@@ -2,6 +2,16 @@
 
 Export a Stoat server channel, group chat, or one-to-one direct message to a local UTF-8 text file. The exporter runs as a desktop app or from the terminal and uses the messages your Stoat account or bot can read.
 
+> [!IMPORTANT]
+> This is an independent community project. Follow Stoat's [Terms of Service](https://stoat.chat/legal/terms), [Stoat Supplement](https://stoat.chat/legal/terms-stoat-supplement), and [Community Guidelines](https://stoat.chat/legal/community-guidelines) when exporting or sharing messages.
+
+## Responsible use
+
+- Start each export from a user account yourself. Stoat's Community Guidelines require the account holder to explicitly and manually initiate automated activity on user accounts.
+- Get explicit permission from the people whose personal information you would collect, including through message exports. Treat access to a channel or DM and permission to share its contents as separate decisions.
+- Follow the rules of the server or chat. Before sharing a transcript, confirm you have the necessary rights and permissions and redact private information. Keep transcripts, passwords, session tokens, and bot tokens out of public issues and commits.
+- Respect Stoat's permissions and rate limits. The exporter uses Stoat's API to read history available to the signed-in account or bot.
+
 ## Requirements
 
 - Python 3.10 or newer. The terminal version uses the Python standard library.
@@ -59,3 +69,11 @@ Omit range flags to export all readable history. Omit `-o` to save to `exports/s
 - The exporter creates the destination folder as needed. If a filename is already taken, it tries `stoat_channel_2.txt`, `stoat_channel_3.txt`, and so on. The status message shows the filename it saved.
 
 The exporter keeps credentials in memory and uses the [Stoat API](https://developers.stoat.chat/developers/api/authentication/). **Sign out** revokes the session created by the desktop app. Closing the app also attempts to revoke that session.
+
+## Issues and contributions
+
+Use [GitHub Issues](https://github.com/StarryEyedWanderer/stoat-chat-exporter/issues/new/choose) for bugs or feature requests. Use synthetic messages or redacted examples to reproduce a bug. Pull requests are welcome. For vulnerabilities, follow the [security reporting instructions](SECURITY.md).
+
+## License
+
+The exporter code and documentation are free and open source under the [MIT License](LICENSE). Stoat and any exported messages remain subject to their own terms and rights.

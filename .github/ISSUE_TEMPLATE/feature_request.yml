@@ -1,0 +1,17 @@
+name: Feature request
+description: Suggest an improvement to Stoat Exporter.
+title: "[Feature] "
+body:
+  - type: textarea
+    id: workflow
+    attributes:
+      label: What are you trying to do?
+      description: Describe your workflow without sharing personal information or chat logs.
+    validations:
+      required: true
+  - type: textarea
+    id: suggestion
+    attributes:
+      label: What should the exporter do?
+    validations:
+      required: true
