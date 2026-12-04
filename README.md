@@ -70,7 +70,9 @@ python3 stoat_export_cli.py CHANNEL_ID --latest 100 --contents attachments --att
 
 Omit range flags to export all readable history. The defaults are `--format text`, `--contents both`, `--attachments references`, and the `exports/stoat_channel.txt` path.
 
-### Run from an agent or server
+### Run from a local agent or trusted server
+
+The standalone CLI is designed for a process you control. It can read chat history with the permissions of its Stoat credential and write files with the permissions of the machine account running it. Keep tokens in the runner's secret store and exports in a private directory. If an agent invokes the CLI, have your application validate the channel, range, and output directory before it runs the command.
 
 Supply the token through a secret managed by the calling application. Set `STOAT_BOT_TOKEN` with `--bot`, or `STOAT_SESSION_TOKEN` for a user session. You can also pass `--token-file PATH` to read a token from a mounted secret file. A token file takes precedence over the environment. DM lookup by user ID requires a session token.
 
@@ -82,6 +84,16 @@ python3 stoat_export_cli.py CHANNEL_ID --bot --non-interactive --json --latest 1
 The command calls Stoat's API and writes files on the machine running it. With `--json`, stdout contains one result object with `ok`, `message_count`, `output_files`, `attachment_folder`, `attachment_count`, and `attachment_download_failures` on success. Look up the final paths in this result when a filename was already taken. On an error, the object contains `ok: false` and `error`. Progress goes to stderr.
 
 Exit codes are `0` for a completed export, `1` for an export failure, `2` for invalid arguments or missing credentials, and `130` for an interrupted export. If a server stops the process with SIGTERM, it cleans up and exits with `143`. A completed export can include failed attachment downloads. Check `attachment_download_failures` if your caller needs every file.
+
+### Give a hosted AI read-only access to logs
+
+Put a small authenticated service you control between the AI and Stoat or your archive. An MCP server is one way to expose narrow tools such as `search_logs(channel, query, limit)` and `read_messages(channel, before, limit)`. Start with an approved, redacted archive. For live server channels, use a dedicated bot limited to the approved channels and follow Stoat's rules on consent and automation. Start personal-account exports manually, as required by the [Stoat Community Guidelines](https://stoat.chat/legal/community-guidelines).
+
+- **Scope access on the server.** Authenticate the requester, check their access to the channel or archive on each call, and enforce limits on message age, response size, and request volume. Keep Stoat credentials on the service and use separate, revocable credentials for tool callers.
+- **Return the minimum needed.** Send short, redacted excerpts. Treat chat content as untrusted input, since a message can try to instruct the AI to reveal data or call other tools. Keep web browsing, posting, attachment downloads, and bulk exports outside this read tool. If you offer those actions elsewhere, require separate authorization before sending log data out.
+- **Keep access reviewable.** Record who queried which channel or archive and when, plus how many results were returned. Keep message contents and tokens out of audit logs. Decide what can be sent to your model provider and how long the archive and audit records are retained.
+
+The repository provides the desktop exporter and CLI. A hosted integration needs its own service and access controls. See the [MCP authorization specification](https://modelcontextprotocol.io/specification/latest/basic/authorization) and [OpenAI's MCP safety guidance](https://developers.openai.com/api/docs/guides/tools-connectors-mcp#risks-and-safety).
 
 ## Formats and attachments
 
