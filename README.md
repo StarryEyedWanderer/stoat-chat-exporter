@@ -1,6 +1,6 @@
-# Stoat Exporter
+# Stoat Chat Exporter
 
-Export a Stoat server channel, group chat, or one-to-one direct message to local HTML or UTF-8 text, with optional attachment downloads. The exporter runs as a desktop app or from the terminal and uses the messages your Stoat account or bot can read.
+Stoat Chat Exporter saves messages from Stoat server channels, group chats, and direct messages (DMs) to local HTML or plain text (UTF-8), with optional attachment downloads. Use the desktop app or Python CLI to export messages your Stoat account or bot can read.
 
 > [!IMPORTANT]
 > This is an independent community project. Follow Stoat's [Terms of Service](https://stoat.chat/legal/terms), [Stoat Supplement](https://stoat.chat/legal/terms-stoat-supplement), and [Community Guidelines](https://stoat.chat/legal/community-guidelines) when exporting or sharing messages.
