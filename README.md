@@ -35,6 +35,8 @@ python3 stoat_export.py
 
 To replace speaker names, tick **Choose which speakers to anonymize before saving**. After fetching the selected message range, the app counts distinct speakers and shows a checkbox for each one. Tick the speakers you want to rename and click **Save export**. Their author and reply labels become `anonymized chatter #1`, `anonymized chatter #2`, and so on, with the same aliases in both formats. Review message text and attachments for identifying details before sharing the transcript.
 
+Tick **Show channel or user ID in text exports** to include the channel ID in the text header, or the recipient's user ID when using **Direct message**. The box starts unchecked. It applies to a text transcript or a text list of attachment references.
+
 | Range | What it exports |
 | --- | --- |
 | **Latest N messages** | Up to the specified number of recent messages. The desktop app starts at 100. |

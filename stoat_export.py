@@ -528,9 +528,10 @@ def write_text_attachment(stream, attachment, folder_name):
         stream.write(f"  [not downloaded: {attachment.error}]\n")
 
 
-def write_text(stream, transcript, folder_name, cancel):
-    channel, messages, users, nicknames, attachments = transcript
-    stream.write(f"Stoat channel {channel} | {len(messages):,} messages | UTC\n\n")
+def write_text(stream, transcript, folder_name, cancel, *, id_label):
+    _, messages, users, nicknames, attachments = transcript
+    title = id_label or "Stoat chat history"
+    stream.write(f"{title} | {len(messages):,} messages | UTC\n\n")
     for message_id in sorted(messages):
         check_cancelled(cancel)
         message = messages[message_id]
@@ -556,8 +557,10 @@ def write_text(stream, transcript, folder_name, cancel):
         stream.write("\n")
 
 
-def write_text_references(stream, transcript, folder_name, cancel):
+def write_text_references(stream, transcript, folder_name, cancel, *, id_label):
     _, _, _, _, attachments = transcript
+    if id_label:
+        stream.write(f"{id_label}\n")
     stream.write(f"Stoat attachment references | {len(attachments):,} attachments\n\n")
     for attachment in attachments.values():
         check_cancelled(cancel)
@@ -787,7 +790,7 @@ def install_export(documents, attachment_source, attachment_folder, cancel):
 
 def write_export(
     output, channel, messages, users, nicknames, report, cancel, *,
-    export_format, download, contents="both",
+    export_format, download, contents="both", include_text_id=None, dm_user=None,
 ):
     check_cancelled(cancel)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -797,7 +800,13 @@ def write_export(
     text_suffix = output.suffix
     if not text_suffix or text_suffix.lower() in (".html", ".htm"):
         text_suffix = ".txt"
-    text_writer = write_text_references if attachments_only else write_text
+    # Command-line callers keep the existing headers unless an option is supplied.
+    if include_text_id is None:
+        include_text_id = not attachments_only
+    id_label = None
+    if include_text_id:
+        id_label = f"Stoat channel {channel}" if dm_user is None else f"Stoat DM with user {dm_user}"
+    text_writer = partial(write_text_references if attachments_only else write_text, id_label=id_label)
     html_writer = write_html_references if attachments_only else write_html
     writers = {
         "text": [(text_suffix, text_writer)],
@@ -1218,6 +1227,7 @@ def launch_gui():
     output_contents = tk.StringVar(value="Both")
     attachment_mode = tk.StringVar(value="References only")
     review_names = tk.BooleanVar(value=False)
+    include_text_id = tk.BooleanVar(value=False)
 
     def attachments_enabled():
         return output_contents.get() != "Text"
@@ -1227,6 +1237,9 @@ def launch_gui():
 
     def transcript_enabled():
         return output_contents.get() != "Attachments"
+
+    def text_output_enabled():
+        return format_enabled() and output_format.get() != "HTML"
 
     choice_row(destination, 1, "Format", output_format, FORMAT_CHOICES, format_enabled)
     choice_row(destination, 2, "Contents", output_contents, CONTENT_CHOICES)
@@ -1240,6 +1253,12 @@ def launch_gui():
     )
     speaker_review.grid(row=5, column=1, columnspan=2, sticky="w", pady=(4, 0))
     controls.append((speaker_review, transcript_enabled))
+    text_id_checkbox = ttk.Checkbutton(
+        destination, text="Show channel or user ID in text exports",
+        variable=include_text_id, style="Card.TCheckbutton",
+    )
+    text_id_checkbox.grid(row=6, column=1, columnspan=2, sticky="w")
+    controls.append((text_id_checkbox, text_output_enabled))
 
     def browse():
         try:
@@ -1350,7 +1369,7 @@ def launch_gui():
 
     def prepare_export(
         channel, recipient, token, token_header, selection,
-        output, format_name, contents, download, review, report, signal,
+        output, format_name, contents, download, review, show_text_id, report, signal,
     ):
         channel, messages, users, nicknames = fetch_chat(
             channel, token, token_header, selection, report, signal, dm_user=recipient,
@@ -1360,6 +1379,7 @@ def launch_gui():
             saved = write_export(
                 output, channel, messages, users, nicknames | aliases, report, signal,
                 export_format=format_name, contents=contents, download=download,
+                include_text_id=show_text_id, dm_user=recipient,
             )
             return "saved", (contents, (len(messages), saved))
 
@@ -1537,6 +1557,7 @@ def launch_gui():
             prepare_export, channel, recipient, token, token_header, selection, output,
             FORMAT_CHOICES[output_format.get()], contents,
             attachment_mode.get() == "Download files", transcript_enabled() and review_names.get(),
+            text_output_enabled() and include_text_id.get(),
         )
         start_task(
             "Connecting to Stoat...", run_export_job, job, can_cancel=True,
@@ -1551,7 +1572,7 @@ def launch_gui():
     export_button.grid(row=0, column=2)
     root.protocol("WM_DELETE_WINDOW", close)
 
-    for choice in (target_mode, token_kind, mode, output_contents, attachment_mode):
+    for choice in (target_mode, token_kind, mode, output_format, output_contents, attachment_mode):
         choice.trace_add("write", refresh_controls)
     refresh_controls()
     root.resizable(True, False)
