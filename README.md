@@ -33,6 +33,8 @@ python3 stoat_export.py
 2. Click **Sign in to Stoat**, enter your email and password, and complete two-factor verification if prompted. This fills the masked **Session token** field. To paste a token manually, click **Session** or **Bot** and use its field. Choosing **Direct message** selects **Session** automatically.
 3. Click a message range button. In **Output**, choose a **Format** and select **Text**, **Attachments**, or **Both** under **Contents**. When attachments are included, choose **References only** or **Download files**. Then click **Export messages**. Leave **Output path** blank to save under `exports/stoat_channel` in the directory you run the exporter from, or use **Browse** to save elsewhere. Click **Open output folder** to open the destination in your file manager.
 
+To replace speaker names, tick **Choose which speakers to anonymize before saving**. After fetching the selected message range, the app counts distinct speakers and shows a checkbox for each one. Tick the speakers you want to rename and click **Save export**. Their author and reply labels become `anonymized chatter #1`, `anonymized chatter #2`, and so on, with the same aliases in both formats. Review message text and attachments for identifying details before sharing the transcript.
+
 | Range | What it exports |
 | --- | --- |
 | **Latest N messages** | Up to the specified number of recent messages. The desktop app starts at 100. |

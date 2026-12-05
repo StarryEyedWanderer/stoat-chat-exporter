@@ -11,8 +11,10 @@ import re
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from html import escape
 from http.client import HTTPException
 from itertools import count
@@ -417,6 +419,17 @@ def message_time(message_id):
 def author_name(message, users, nicknames):
     user_id = message["author"]
     return nicknames.get(user_id) or users.get(user_id) or user_id
+
+
+def collect_speakers(messages, users, nicknames, cancel):
+    speakers = {}
+    for message_id in sorted(messages):
+        check_cancelled(cancel)
+        message = messages[message_id]
+        author = message["author"]
+        if author not in speakers:
+            speakers[author] = author_name(message, users, nicknames)
+    return speakers
 
 
 def attachment_key(data):
@@ -828,10 +841,7 @@ def write_export(
             return SavedExport(paths, folder, unavailable, attachment_count - unavailable)
 
 
-def export(
-    channel, token, token_header, selection, output, report, cancel, *,
-    dm_user=None, export_format="text", download=False, contents="both",
-):
+def fetch_chat(channel, token, token_header, selection, report, cancel, *, dm_user=None):
     if dm_user is not None:
         if token_header != SESSION_TOKEN:
             raise RuntimeError("Looking up a DM by user ID requires a Stoat session token.")
@@ -841,6 +851,16 @@ def export(
         raise RuntimeError("Message links must belong to the same chat as the export.")
     messages, users, nicknames = fetch_history(
         channel, token, token_header, selection, report, cancel
+    )
+    return channel, messages, users, nicknames
+
+
+def export(
+    channel, token, token_header, selection, output, report, cancel, *,
+    dm_user=None, export_format="text", download=False, contents="both",
+):
+    channel, messages, users, nicknames = fetch_chat(
+        channel, token, token_header, selection, report, cancel, dm_user=dm_user,
     )
     saved = write_export(
         output, channel, messages, users, nicknames, report, cancel,
@@ -986,6 +1006,91 @@ def launch_gui():
             self.secret.delete(0, "end")
             return True
 
+    class SpeakerDialog(simpledialog.Dialog):
+        def __init__(self, speakers):
+            self.speakers = speakers
+            self.selected = {}
+            super().__init__(root, "Anonymize speaker names")
+
+        def body(self, frame):
+            self.configure(background=canvas)
+            self.resizable(False, False)
+            frame.configure(background=canvas, padx=12, pady=8)
+            total = len(self.speakers)
+            noun = "speaker" if total == 1 else "speakers"
+            ttk.Label(frame, text=f"{total:,} distinct {noun}", font=section_font).pack(anchor="w")
+            ttk.Label(frame, text="Tick the speakers whose names you want to replace.").pack(anchor="w", pady=(4, 8))
+
+            actions = ttk.Frame(frame)
+            actions.pack(fill="x", pady=(0, 5))
+            select_all = ttk.Button(actions, text="Select all", command=lambda: self.select_all(True))
+            select_all.pack(side="left", padx=(0, 5))
+            ttk.Button(actions, text="Clear selection", command=lambda: self.select_all(False)).pack(side="left")
+
+            choices = ttk.Frame(frame)
+            choices.pack(fill="x")
+            view = tk.Canvas(choices, width=460, height=220, background=surface, highlightthickness=0)
+            scrollbar = ttk.Scrollbar(choices, orient="vertical", command=view.yview)
+            view.configure(yscrollcommand=scrollbar.set, yscrollincrement=18)
+            view.pack(side="left")
+            scrollbar.pack(side="right", fill="y")
+            items = ttk.Frame(view, style="Card.TFrame")
+            view.create_window(0, 0, width=460, window=items, anchor="nw")
+            items.bind("<Configure>", lambda _: view.configure(scrollregion=view.bbox("all")))
+
+            def scroll(event):
+                up = event.num == 4 or (event.num != 5 and event.delta > 0)
+                view.yview_scroll(-2 if up else 2, "units")
+
+            def reveal_choice(event):
+                top = view.canvasy(0)
+                y = event.widget.winfo_y()
+                bottom = y + event.widget.winfo_height()
+                if y < top:
+                    view.yview_moveto(y / items.winfo_height())
+                elif bottom > top + view.winfo_height():
+                    view.yview_moveto((bottom - view.winfo_height() + 18) / items.winfo_height())
+
+            self.bind("<MouseWheel>", scroll)
+            self.bind("<Button-4>", scroll)
+            self.bind("<Button-5>", scroll)
+            names = {author: " ".join(name.split()) or author for author, name in self.speakers.items()}
+            occurrences = Counter(names.values())
+            for author, name in names.items():
+                label = name if occurrences[name] == 1 else f"{name} ({author})"
+                selected = tk.BooleanVar(master=self, value=False)
+                self.selected[author] = selected
+                checkbox = tk.Checkbutton(
+                    items, text=label, variable=selected, anchor="w", justify="left", wraplength=420,
+                    font=default_font, background=surface, foreground=ink, activebackground=surface,
+                    activeforeground=ink, selectcolor=surface, highlightbackground=surface, highlightcolor=accent,
+                )
+                checkbox.pack(fill="x", padx=5)
+                checkbox.bind("<FocusIn>", reveal_choice)
+
+            ttk.Label(
+                frame, text="Only author and reply labels change. Message text and attachments may still identify people.",
+                wraplength=460, style="Status.TLabel",
+            ).pack(anchor="w", pady=(8, 0))
+            return select_all
+
+        def select_all(self, value):
+            for selected in self.selected.values():
+                selected.set(value)
+
+        def buttonbox(self):
+            buttons = ttk.Frame(self, padding=(12, 0, 12, 12))
+            buttons.pack(anchor="e")
+            ttk.Button(buttons, text="Cancel", command=self.cancel).pack(side="left", padx=(0, 8))
+            ttk.Button(
+                buttons, text="Save export", command=self.ok, style="Export.TButton",
+            ).pack(side="left")
+            self.bind("<Escape>", self.cancel)
+
+        def apply(self):
+            authors = (author for author, selected in self.selected.items() if selected.get())
+            self.result = {author: f"anonymized chatter #{index}" for index, author in enumerate(authors, 1)}
+
     outer = ttk.Frame(root, padding=(24, 14))
     outer.pack(fill="both", expand=True)
     outer.columnconfigure(0, weight=1)
@@ -1112,6 +1217,7 @@ def launch_gui():
     output_format = tk.StringVar(value="Raw text")
     output_contents = tk.StringVar(value="Both")
     attachment_mode = tk.StringVar(value="References only")
+    review_names = tk.BooleanVar(value=False)
 
     def attachments_enabled():
         return output_contents.get() != "Text"
@@ -1119,12 +1225,21 @@ def launch_gui():
     def format_enabled():
         return output_contents.get() != "Attachments" or attachment_mode.get() != "Download files"
 
+    def transcript_enabled():
+        return output_contents.get() != "Attachments"
+
     choice_row(destination, 1, "Format", output_format, FORMAT_CHOICES, format_enabled)
     choice_row(destination, 2, "Contents", output_contents, CONTENT_CHOICES)
     choice_row(destination, 3, "Attachments", attachment_mode,
                ("References only", "Download files"), attachments_enabled)
     output_value = tk.StringVar(value=str(DEFAULT_OUTPUT.with_suffix("")))
     entry(destination, 4, "Output path", output_value)
+    speaker_review = ttk.Checkbutton(
+        destination, text="Choose which speakers to anonymize before saving",
+        variable=review_names, style="Card.TCheckbutton",
+    )
+    speaker_review.grid(row=5, column=1, columnspan=2, sticky="w", pady=(4, 0))
+    controls.append((speaker_review, transcript_enabled))
 
     def browse():
         try:
@@ -1233,13 +1348,29 @@ def launch_gui():
         else:
             root.destroy()
 
-    def run_export(channel, recipient, token, token_header, selection, output, format_name, contents, download, signal):
-        try:
-            result = export(
-                channel, token, token_header, selection, output,
-                lambda message: events.put(("progress", message)), signal, dm_user=recipient,
-                export_format=format_name, download=download, contents=contents,
+    def prepare_export(
+        channel, recipient, token, token_header, selection,
+        output, format_name, contents, download, review, report, signal,
+    ):
+        channel, messages, users, nicknames = fetch_chat(
+            channel, token, token_header, selection, report, signal, dm_user=recipient,
+        )
+
+        def save(aliases, report, signal):
+            saved = write_export(
+                output, channel, messages, users, nicknames | aliases, report, signal,
+                export_format=format_name, contents=contents, download=download,
             )
+            return "saved", (contents, (len(messages), saved))
+
+        if review and messages:
+            speakers = collect_speakers(messages, users, nicknames, signal)
+            return "review-speakers", (speakers, save)
+        return save({}, report, signal)
+
+    def run_export_job(job, signal):
+        try:
+            result = job(lambda message: events.put(("progress", message)), signal)
         except ExportCancelled:
             events.put(("cancelled", None))
         except EXPORT_ERRORS as error:
@@ -1248,7 +1379,7 @@ def launch_gui():
             else:
                 events.put(("error", export_error(error)))
         else:
-            events.put(("saved", (contents, result)))
+            events.put(result)
 
     def run_sign_in(credentials, _signal):
         try:
@@ -1294,6 +1425,8 @@ def launch_gui():
                 if not cancel.is_set():
                     status.set(payload)
                 continue
+            if kind == "review-speakers" and cancel.is_set():
+                kind, payload = "cancelled", None
             cancel = None
             if kind == "signed-in":
                 owned_token = payload
@@ -1315,7 +1448,15 @@ def launch_gui():
                     root.destroy()
                 return
             set_running(False)
-            if kind == "saved":
+            if kind == "review-speakers":
+                speakers, save = payload
+                status.set("Review speakers before saving")
+                aliases = SpeakerDialog(speakers).result
+                if aliases is None:
+                    status.set("Export cancelled")
+                else:
+                    start_task("Preparing export...", run_export_job, partial(save, aliases), can_cancel=True)
+            elif kind == "saved":
                 contents, (total, saved) = payload
                 if not saved.paths:
                     status.set(f"Saved {saved.attachment_count:,} files to {saved.attachment_folder.name}/")
@@ -1391,11 +1532,14 @@ def launch_gui():
 
         session_visible.set(False)
         bot_visible.set(False)
+        contents = CONTENT_CHOICES[output_contents.get()]
+        job = partial(
+            prepare_export, channel, recipient, token, token_header, selection, output,
+            FORMAT_CHOICES[output_format.get()], contents,
+            attachment_mode.get() == "Download files", transcript_enabled() and review_names.get(),
+        )
         start_task(
-            "Connecting to Stoat...", run_export, channel, recipient, token, token_header, selection, output,
-            FORMAT_CHOICES[output_format.get()], CONTENT_CHOICES[output_contents.get()],
-            attachment_mode.get() == "Download files",
-            can_cancel=True,
+            "Connecting to Stoat...", run_export_job, job, can_cancel=True,
         )
 
     sign_in_button = ttk.Button(session_actions, text="Sign in to Stoat", command=toggle_sign_in, width=13)
