@@ -152,8 +152,8 @@ def build_parser():
                         help="output format (default: text)")
     parser.add_argument("--contents", choices=tuple(CONTENT_CHOICES.values()), default="both",
                         help="export chat text, attachments, or both (default: both)")
-    parser.add_argument("--attachments", choices=("references", "download"), default="references",
-                        help="keep attachment links or download the files (default: references)")
+    parser.add_argument("--attachments", choices=("references", "download", "embed"), default="references",
+                        help="keep links, download the files, or embed them in HTML (default: references)")
     parser.add_argument("--include-text-id", action=argparse.BooleanOptionalAction, default=None,
                         help="include or omit the channel or recipient user ID in text exports")
     parser.add_argument("--include-profiles", action="store_true",
@@ -186,7 +186,7 @@ def build_parser():
 def export(
     channel, token, token_header, selection, output, report, cancel, *,
     dm_user=None, export_format="text", download=False, contents="both",
-    include_text_id=None, select_speakers=None, include_profiles=False,
+    include_text_id=None, select_speakers=None, include_profiles=False, embed=False,
 ):
     profile_data = {} if include_profiles and export_format != "text" and contents != "attachments" else None
     channel, messages, users, nicknames = fetch_chat(
@@ -204,7 +204,7 @@ def export(
     saved = write_export(
         output, channel, messages, users, nicknames | aliases, report, cancel,
         export_format=export_format, download=download, contents=contents,
-        include_text_id=include_text_id, dm_user=dm_user if include_text_id else None, profiles=profiles,
+        include_text_id=include_text_id, dm_user=dm_user if include_text_id else None, profiles=profiles, embed=embed,
     )
     return len(messages), saved
 
@@ -218,6 +218,8 @@ def main(argv=None):
     options = argv[:argv.index("--")] if "--" in argv else argv
     parser.json_output = "--json" in options
     args = parser.parse_args(argv)
+    if args.attachments == "embed" and args.contents != "text" and args.format == "text":
+        parser.error("--attachments embed requires --format html or --format both")
     if args.dm_user and args.bot:
         parser.error("--dm-user requires a Stoat session token")
     if args.sign_in:
@@ -266,6 +268,7 @@ def main(argv=None):
             lambda message: print(message, file=sys.stderr), Event(), dm_user=args.dm_user,
             export_format=args.format, download=args.attachments == "download", contents=args.contents,
             include_text_id=args.include_text_id, select_speakers=select_speakers, include_profiles=args.include_profiles,
+            embed=args.attachments == "embed",
         )
     except EXPORT_ERRORS as error:
         message = export_error(error)
@@ -298,7 +301,7 @@ def main(argv=None):
     else:
         if paths:
             summary = (
-                f"{saved.attachment_count:,} attachment references"
+                f"{saved.attachment_count:,} {'embedded attachments' if saved.embedded else 'attachment references'}"
                 if args.contents == "attachments" else f"{total:,} messages"
             )
             print(f"Saved {summary} to: {', '.join(paths)}")

@@ -370,6 +370,9 @@ def launch_gui():
     def attachments_enabled():
         return output_contents.get() != "Text"
 
+    def embed_selected():
+        return attachments_enabled() and attachment_mode.get() == "Embed in HTML"
+
     def format_enabled():
         return output_contents.get() != "Attachments" or attachment_mode.get() != "Download files"
 
@@ -382,10 +385,10 @@ def launch_gui():
     def profiles_enabled():
         return transcript_enabled() and output_format.get() != "Raw text"
 
-    choice_row(destination, 1, "Format", output_format, FORMAT_CHOICES, format_enabled)
+    format_buttons = choice_row(destination, 1, "Format", output_format, FORMAT_CHOICES, format_enabled)
     choice_row(destination, 2, "Contents", output_contents, CONTENT_CHOICES)
     choice_row(destination, 3, "Attachments", attachment_mode,
-               ("References only", "Download files"), attachments_enabled)
+               ("References only", "Download files", "Embed in HTML"), attachments_enabled)
     output_value = tk.StringVar(value=str(DEFAULT_OUTPUT.with_suffix("")))
     entry(destination, 4, "Output path", output_value)
     speaker_review = ttk.Checkbutton(
@@ -473,6 +476,9 @@ def launch_gui():
         if dm_selected() and bot_selected():
             token_kind.set("Session")
             return
+        if embed_selected() and output_format.get() == "Raw text":
+            output_format.set("HTML")
+            return
         if session_selected():
             bot_visible.set(False)
         else:
@@ -482,6 +488,8 @@ def launch_gui():
             widget.state(["!disabled"] if enabled else ["disabled"])
         if dm_selected():
             token_buttons["Bot"].state(["disabled"])
+        if embed_selected():
+            format_buttons["Raw text"].state(["disabled"])
 
     def set_running(running, can_cancel=False):
         refresh_controls()
@@ -516,7 +524,7 @@ def launch_gui():
 
     def prepare_export(
         channel, recipient, token, token_header, selection,
-        output, format_name, contents, download, review, show_text_id, show_profiles, report, signal,
+        output, format_name, contents, download, embed, review, show_text_id, show_profiles, report, signal,
     ):
         profile_data = {} if show_profiles else None
         channel, messages, users, nicknames = fetch_chat(
@@ -530,7 +538,7 @@ def launch_gui():
             saved = write_export(
                 output, channel, messages, users, nicknames | aliases, report, signal,
                 export_format=format_name, contents=contents, download=download,
-                include_text_id=show_text_id, dm_user=recipient, profiles=profiles,
+                include_text_id=show_text_id, dm_user=recipient, profiles=profiles, embed=embed,
             )
             return "saved", (contents, (len(messages), saved))
 
@@ -633,7 +641,8 @@ def launch_gui():
                     status.set(f"Saved {saved.attachment_count:,} files to {saved.attachment_folder.name}/")
                 else:
                     if contents == "attachments":
-                        summary = f"{saved.attachment_count:,} attachment references"
+                        noun = "embedded attachments" if saved.embedded else "attachment references"
+                        summary = f"{saved.attachment_count:,} {noun}"
                     else:
                         noun = "message" if total == 1 else "messages"
                         summary = f"{total:,} {noun}"
@@ -707,7 +716,8 @@ def launch_gui():
         job = partial(
             prepare_export, channel, recipient, token, token_header, selection, output,
             FORMAT_CHOICES[output_format.get()], contents,
-            attachment_mode.get() == "Download files", transcript_enabled() and review_names.get(),
+            attachment_mode.get() == "Download files", embed_selected(),
+            transcript_enabled() and review_names.get(),
             text_output_enabled() and include_text_id.get(),
             profiles_enabled() and include_profiles.get(),
         )

@@ -586,17 +586,18 @@ EXPORT_ERRORS = (
 
 # stoat_exporter/formats.py
 
-def write_text_attachment(stream, attachment, folder_name):
+def write_text_attachment(stream, attachment, folder_name, embedded=False):
     stream.write(f"[attachment: {attachment.name}]\n")
     if attachment.local_name:
-        stream.write(f"  {folder_name}/{attachment.local_name}\n")
+        location = f"Embedded in {folder_name}.html" if embedded else f"{folder_name}/{attachment.local_name}"
+        stream.write(f"  {location}\n")
     elif attachment.url:
         stream.write(f"  {attachment.url}\n")
     if attachment.error:
         stream.write(f"  [not downloaded: {attachment.error}]\n")
 
 
-def write_text(stream, transcript, folder_name, cancel, *, id_label):
+def write_text(stream, transcript, folder_name, cancel, *, id_label, embedded=False):
     _, messages, users, nicknames, attachments = transcript
     title = id_label or "Stoat chat history"
     stream.write(f"{title} | {len(messages):,} messages | UTC\n\n")
@@ -618,21 +619,21 @@ def write_text(stream, transcript, folder_name, cancel, *, id_label):
             stream.write(f"[system: {message['system']['type']}]\n")
         if attachments:
             for data in message.get("attachments") or []:
-                write_text_attachment(stream, attachments[attachment_key(data)], folder_name)
+                write_text_attachment(stream, attachments[attachment_key(data)], folder_name, embedded)
         for embed in message.get("embeds") or []:
             label = embed.get("url") or embed.get("title") or embed.get("type", "unknown")
             stream.write(f"[embed: {label}]\n")
         stream.write("\n")
 
 
-def write_text_references(stream, transcript, folder_name, cancel, *, id_label):
+def write_text_references(stream, transcript, folder_name, cancel, *, id_label, embedded=False):
     _, _, _, _, attachments = transcript
     if id_label:
         stream.write(f"{id_label}\n")
     stream.write(f"Stoat attachment references | {len(attachments):,} attachments\n\n")
     for attachment in attachments.values():
         check_cancelled(cancel)
-        write_text_attachment(stream, attachment, folder_name)
+        write_text_attachment(stream, attachment, folder_name, embedded)
         stream.write("\n")
     if not attachments:
         stream.write("No attachments in this export.\n")
@@ -725,7 +726,42 @@ GRADIENT_FUNCTIONS = {"rgb", "rgba", "hsl", "hsla"}
 AVATAR_DATA = re.compile(r"data:image/(?:png|jpeg|gif|webp|avif);base64,[A-Za-z0-9+/]+=*")
 
 
-def write_html_attachment(stream, attachment, folder_name):
+def write_embedded_attachment(stream, attachment, open_embedded, embedded_ids, cancel):
+    name = escape(attachment.name)
+    key = attachment.local_name
+    if key in embedded_ids:
+        stream.write(f'<div class="attachment"><a href="#{embedded_ids[key]}">{name}</a></div>\n')
+        return
+
+    anchor = f"attachment-{len(embedded_ids) + 1}"
+    embedded_ids[key] = anchor
+    content_type = attachment.media_type
+    if content_type in IMAGE_PREVIEWS:
+        start, end = f'<img alt="{name}" loading="lazy" src="', '\">'
+    elif content_type in VIDEO_PREVIEWS:
+        start, end = f'<video controls preload="none" aria-label="{name}" src="', '\"></video>'
+    elif content_type in AUDIO_PREVIEWS:
+        start, end = f'<audio controls preload="none" aria-label="{name}" src="', '\"></audio>'
+    else:
+        content_type = "application/octet-stream"
+        start, end = f'<a download="{name}" href="', f'\">{name}</a>'
+
+    stream.write(f'<div class="attachment" id="{anchor}">{start}data:{content_type};base64,')
+    with open_embedded(key) as source:
+        # Use multiples of three bytes so Base64 padding only occurs at EOF.
+        for chunk in iter(lambda: source.read(3 * 64 * 1024), b""):
+            check_cancelled(cancel)
+            stream.write(b64encode(chunk).decode("ascii"))
+    stream.write(end)
+    if content_type != "application/octet-stream":
+        stream.write(f'<span class="note">{name}</span>')
+    stream.write("</div>\n")
+
+
+def write_html_attachment(stream, attachment, folder_name, *, open_embedded=None, embedded_ids=None, cancel=None):
+    if open_embedded is not None and attachment.local_name:
+        write_embedded_attachment(stream, attachment, open_embedded, embedded_ids, cancel)
+        return
     name = escape(attachment.name)
     stream.write('<div class="attachment">')
     if attachment.local_name:
@@ -746,13 +782,14 @@ def write_html_attachment(stream, attachment, folder_name):
     stream.write("</div>\n")
 
 
-def start_html(stream, title, summary, sidebar_details, profile_styles=""):
-    image_sources = "'self' file: data:" if profile_styles else "'self' file:"
+def start_html(stream, title, summary, sidebar_details, profile_styles="", *, embedded=False):
+    image_sources = "'self' file: data:" if profile_styles or embedded else "'self' file:"
+    media_sources = "'self' file: data:" if embedded else "'self' file:"
     stream.write(f"""<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src {image_sources}; media-src 'self' file:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src {image_sources}; media-src {media_sources}; base-uri 'none'; form-action 'none'">
 <title>{escape(title)} · Stoat Exporter</title>
 <style>{CHAT_STYLES}{profile_styles}</style>
 </head><body>
@@ -776,15 +813,21 @@ def close_html(stream):
     stream.write('<div id="latest"></div></div></main></div></body></html>\n')
 
 
-def write_html_references(stream, transcript, folder_name, cancel):
+def write_html_references(stream, transcript, folder_name, cancel, *, open_embedded=None):
     _, _, _, _, attachments = transcript
     summary = f"{len(attachments):,} attachments"
-    start_html(stream, "Attachment references", summary, f"<dt>References</dt><dd>{len(attachments):,}</dd>")
+    embedded = open_embedded is not None
+    title = "Attachments" if embedded else "Attachment references"
+    label = "Attachments" if embedded else "References"
+    start_html(stream, title, summary, f"<dt>{label}</dt><dd>{len(attachments):,}</dd>", embedded=embedded)
     if not attachments:
         stream.write('<p class="empty">No attachments in this export.</p>\n')
+    embedded_ids = {}
     for attachment in attachments.values():
         check_cancelled(cancel)
-        write_html_attachment(stream, attachment, folder_name)
+        write_html_attachment(
+            stream, attachment, folder_name, open_embedded=open_embedded, embedded_ids=embedded_ids, cancel=cancel,
+        )
     close_html(stream)
 
 
@@ -807,7 +850,7 @@ def profile_css(profile, css_class):
     return "\n".join(styles), bool(avatar)
 
 
-def write_html(stream, transcript, folder_name, cancel, *, profiles=None):
+def write_html(stream, transcript, folder_name, cancel, *, profiles=None, open_embedded=None):
     channel, messages, users, nicknames, attachments = transcript
     sidebar_details = f"<dt>Channel ID</dt><dd><code>{escape(channel)}</code></dd>"
     if attachments is not None:
@@ -822,9 +865,13 @@ def write_html(stream, transcript, folder_name, cancel, *, profiles=None):
         profile_styles.append(style)
         if has_avatar:
             avatar_authors.add(user)
-    start_html(stream, "Chat history", f"{len(messages):,} messages · UTC", sidebar_details, "\n".join(profile_styles))
+    start_html(
+        stream, "Chat history", f"{len(messages):,} messages · UTC", sidebar_details, "\n".join(profile_styles),
+        embedded=open_embedded is not None,
+    )
     if not messages:
         stream.write('<p class="empty">No messages in this export.</p>\n')
+    embedded_ids = {}
     previous_author = None
     previous_time = None
     for message_id in sorted(messages):
@@ -873,7 +920,10 @@ def write_html(stream, transcript, folder_name, cancel, *, profiles=None):
             stream.write(f'<p class="note">System · {escape(message["system"]["type"])}</p>')
         if attachments:
             for data in message.get("attachments") or []:
-                write_html_attachment(stream, attachments[attachment_key(data)], folder_name)
+                write_html_attachment(
+                    stream, attachments[attachment_key(data)], folder_name,
+                    open_embedded=open_embedded, embedded_ids=embedded_ids, cancel=cancel,
+                )
         for embed in message.get("embeds") or []:
             label = embed.get("url") or embed.get("title") or embed.get("type", "unknown")
             stream.write(f'<p class="note">Embed · {escape(label)}</p>')
@@ -881,7 +931,10 @@ def write_html(stream, transcript, folder_name, cancel, *, profiles=None):
     close_html(stream)
 
 
-def export_writers(export_format, text_suffix, channel, *, attachments_only, include_text_id, dm_user, profiles=None):
+def export_writers(
+    export_format, text_suffix, channel, *, attachments_only, include_text_id, dm_user,
+    profiles=None, open_embedded=None,
+):
     """Choose renderers that write to a text stream with a caller-supplied attachment path."""
     # Command-line callers keep the existing headers unless an option is supplied.
     if include_text_id is None:
@@ -889,8 +942,12 @@ def export_writers(export_format, text_suffix, channel, *, attachments_only, inc
     id_label = None
     if include_text_id:
         id_label = f"Stoat channel {channel}" if dm_user is None else f"Stoat DM with user {dm_user}"
-    text_writer = partial(write_text_references if attachments_only else write_text, id_label=id_label)
-    html_writer = write_html_references if attachments_only else partial(write_html, profiles=profiles)
+    text_writer = partial(
+        write_text_references if attachments_only else write_text,
+        id_label=id_label, embedded=open_embedded is not None,
+    )
+    html_writer = (partial(write_html_references, open_embedded=open_embedded) if attachments_only
+                   else partial(write_html, profiles=profiles, open_embedded=open_embedded))
     return {
         "text": [(text_suffix, text_writer)],
         "html": [(".html", html_writer)],
@@ -909,6 +966,7 @@ class SavedExport:
     attachment_folder: Path | None
     unavailable: int
     attachment_count: int = 0
+    embedded: bool = False
 
 
 def output_path(value):
@@ -992,28 +1050,38 @@ def install_export(documents, attachment_source, attachment_folder, cancel):
 
 def write_export(
     output, channel, messages, users, nicknames, report, cancel, *,
-    export_format, download, contents="both", include_text_id=None, dm_user=None, profiles=None,
+    export_format, download, contents="both", include_text_id=None, dm_user=None, profiles=None, embed=False,
 ):
     check_cancelled(cancel)
-    output.parent.mkdir(parents=True, exist_ok=True)
     include_attachments = contents != "text"
-    download = download and include_attachments
+    embed = embed and include_attachments
+    if embed and export_format == "text":
+        raise ValueError("Embedding attachments requires HTML output.")
+    download = download and include_attachments and not embed
+    output.parent.mkdir(parents=True, exist_ok=True)
     attachments_only = contents == "attachments"
     text_suffix = output.suffix
     if not text_suffix or text_suffix.lower() in (".html", ".htm"):
         text_suffix = ".txt"
-    writers = [] if attachments_only and download else export_writers(
-        export_format, text_suffix, channel,
-        attachments_only=attachments_only, include_text_id=include_text_id, dm_user=dm_user, profiles=profiles,
-    )
     with tempfile.TemporaryDirectory(prefix=".stoat-export-", dir=output.parent) as directory:
         staging = Path(directory)
-        attachment_source = staging / "attachments" if download else None
+        attachment_source = staging / "attachments" if download or embed else None
+
+        def open_attachment(name):
+            return (attachment_source / name).open("rb")
+
+        writers = [] if attachments_only and download else export_writers(
+            export_format, text_suffix, channel, attachments_only=attachments_only,
+            include_text_id=include_text_id, dm_user=dm_user, profiles=profiles,
+            open_embedded=open_attachment if embed else None,
+        )
         attachments = prepare_attachments(messages, attachment_source, report, cancel) if include_attachments else None
         transcript = channel, messages, users, nicknames, attachments
         attachment_count = len(attachments) if attachments is not None else 0
         unavailable = sum(attachment.error is not None for attachment in (attachments or {}).values())
-        if not writers:
+        if embed:
+            report("Embedding attachments in HTML...")
+        elif not writers:
             report("Saving attachments...")
         elif attachments_only:
             report("Writing attachment references...")
@@ -1038,7 +1106,7 @@ def write_export(
                 install_export(documents, attachment_source, folder, cancel)
             except FileExistsError:
                 continue
-            return SavedExport(paths, folder, unavailable, attachment_count - unavailable)
+            return SavedExport(paths, folder, unavailable, attachment_count - unavailable, embed)
 
 
 # stoat_exporter/cli.py
@@ -1167,8 +1235,8 @@ def build_parser():
                         help="output format (default: text)")
     parser.add_argument("--contents", choices=tuple(CONTENT_CHOICES.values()), default="both",
                         help="export chat text, attachments, or both (default: both)")
-    parser.add_argument("--attachments", choices=("references", "download"), default="references",
-                        help="keep attachment links or download the files (default: references)")
+    parser.add_argument("--attachments", choices=("references", "download", "embed"), default="references",
+                        help="keep links, download the files, or embed them in HTML (default: references)")
     parser.add_argument("--include-text-id", action=argparse.BooleanOptionalAction, default=None,
                         help="include or omit the channel or recipient user ID in text exports")
     parser.add_argument("--include-profiles", action="store_true",
@@ -1201,7 +1269,7 @@ def build_parser():
 def export(
     channel, token, token_header, selection, output, report, cancel, *,
     dm_user=None, export_format="text", download=False, contents="both",
-    include_text_id=None, select_speakers=None, include_profiles=False,
+    include_text_id=None, select_speakers=None, include_profiles=False, embed=False,
 ):
     profile_data = {} if include_profiles and export_format != "text" and contents != "attachments" else None
     channel, messages, users, nicknames = fetch_chat(
@@ -1219,7 +1287,7 @@ def export(
     saved = write_export(
         output, channel, messages, users, nicknames | aliases, report, cancel,
         export_format=export_format, download=download, contents=contents,
-        include_text_id=include_text_id, dm_user=dm_user if include_text_id else None, profiles=profiles,
+        include_text_id=include_text_id, dm_user=dm_user if include_text_id else None, profiles=profiles, embed=embed,
     )
     return len(messages), saved
 
@@ -1233,6 +1301,8 @@ def main(argv=None):
     options = argv[:argv.index("--")] if "--" in argv else argv
     parser.json_output = "--json" in options
     args = parser.parse_args(argv)
+    if args.attachments == "embed" and args.contents != "text" and args.format == "text":
+        parser.error("--attachments embed requires --format html or --format both")
     if args.dm_user and args.bot:
         parser.error("--dm-user requires a Stoat session token")
     if args.sign_in:
@@ -1281,6 +1351,7 @@ def main(argv=None):
             lambda message: print(message, file=sys.stderr), Event(), dm_user=args.dm_user,
             export_format=args.format, download=args.attachments == "download", contents=args.contents,
             include_text_id=args.include_text_id, select_speakers=select_speakers, include_profiles=args.include_profiles,
+            embed=args.attachments == "embed",
         )
     except EXPORT_ERRORS as error:
         message = export_error(error)
@@ -1313,7 +1384,7 @@ def main(argv=None):
     else:
         if paths:
             summary = (
-                f"{saved.attachment_count:,} attachment references"
+                f"{saved.attachment_count:,} {'embedded attachments' if saved.embedded else 'attachment references'}"
                 if args.contents == "attachments" else f"{total:,} messages"
             )
             print(f"Saved {summary} to: {', '.join(paths)}")

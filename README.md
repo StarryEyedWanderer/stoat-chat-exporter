@@ -31,7 +31,7 @@ python3 stoat_export.py
    - **Server channel or group DM** — Select **Channel or chat link** and paste its chat link or channel ID.
    - **One-to-one DM** — In Stoat, right-click the other person and select **Copy User ID**. In the exporter, select **Direct message** and paste it into **Recipient user ID**. The exporter finds the existing conversation for the signed-in account.
 2. Click **Sign in to Stoat**, enter your email and password, and complete two-factor verification if prompted. This fills the masked **Session token** field. To paste a token manually, click **Session** or **Bot** and use its field. Choosing **Direct message** selects **Session** automatically.
-3. Click a message range button. In **Output**, choose a **Format** and select **Text**, **Attachments**, or **Both** under **Contents**. When attachments are included, choose **References only** or **Download files**. Then click **Export messages**. Leave **Output path** blank to save under `exports/stoat_channel` in the directory you run the exporter from, or use **Browse** to save elsewhere. Click **Open output folder** to open the destination in your file manager.
+3. Click a message range button. In **Output**, choose a **Format** and select **Text**, **Attachments**, or **Both** under **Contents**. When attachments are included, choose **References only**, **Download files**, or **Embed in HTML**. Then click **Export messages**. Leave **Output path** blank to save under `exports/stoat_channel` in the directory you run the exporter from, or use **Browse** to save elsewhere. Click **Open output folder** to open the destination in your file manager.
 
 To replace speaker names, tick **Choose which speakers to anonymize before saving**. After fetching the selected message range, the app counts distinct speakers and shows a checkbox for each one. Tick the speakers you want to rename and click **Save export**. Their author and reply labels become `anonymized chatter #1`, `anonymized chatter #2`, and so on, with the same aliases in both formats. Review message text and attachments for identifying details before sharing the transcript.
 
@@ -72,6 +72,9 @@ python3 stoat_export_cli.py CHANNEL_ID --latest 100 --format both --attachments 
 
 # Download only the attachment files into chat-files/
 python3 stoat_export_cli.py CHANNEL_ID --latest 100 --contents attachments --attachments download -o chat-files
+
+# Save a single HTML transcript with its attachments embedded
+python3 stoat_export_cli.py CHANNEL_ID --latest 100 --format html --attachments embed -o chat.html
 ```
 
 Omit range flags to export all readable history. The defaults are `--format text`, `--contents both`, `--attachments references`, and the `exports/stoat_channel.txt` path.
@@ -119,9 +122,10 @@ The repository provides the desktop exporter and CLI. A hosted integration needs
 
 - **Raw text** saves a plain `.txt` transcript. **HTML** saves a scrollable `.html` transcript with a fixed header, date dividers, grouped messages, and links between replies and their original messages. Open the HTML in any browser. **Both** saves the two files side by side.
 - **Text** under **Contents** saves the conversation and disables the attachment options. **Both** saves the conversation with the selected attachment option.
-- **Attachments** under **Contents** limits the export to attachments. **References only** writes a list of attachment names and original Stoat links in the selected format. **Download files** saves the files alone and disables **Format**.
+- **Attachments** under **Contents** limits the export to attachments. **References only** writes a list of attachment names and original Stoat links in the selected format. **Download files** saves the files alone and disables **Format**. **Embed in HTML** creates an HTML attachment index.
 - Opening an original file link requires an internet connection. Treat attachment links as part of the private export.
 - Downloaded attachments go in a folder with the same name stem. For example, `chat.txt` and `chat.html` use `chat/`. Keep the folder beside the HTML for offline attachment links and supported media previews. The exporter reports failed downloads and records the details when saving a transcript.
+- **Embed in HTML** includes files uploaded to Stoat in the `.html` itself. Supported images display inline and audio and video play with browser controls. Other files have offline download links. Choose **HTML** for a single file or **Both** to also get a plain-text transcript that points to the HTML. Website links and previews still refer to the original site. Base64 encoding adds about a third to the attachment size.
 
 ## Output and troubleshooting
 
