@@ -133,6 +133,17 @@ The exporter keeps credentials in memory and uses the [Stoat API](https://develo
 
 Use [GitHub Issues](https://github.com/StarryEyedWanderer/stoat-chat-exporter/issues/new/choose) for bugs or feature requests. Use synthetic messages or redacted examples to reproduce a bug. Pull requests are welcome. For vulnerabilities, follow the [security reporting instructions](SECURITY.md).
 
+### Developing the exporter
+
+The desktop launcher uses `stoat_exporter/gui.py`. Running the launcher with arguments or running `python3 -m stoat_exporter.cli` uses the command-line interface. Both use the shared chat selection and export logic in `stoat_exporter/`, where `formats.py` renders to streams and `files.py` saves those results and attachments to disk.
+
+Edit the package sources, then regenerate and check the downloadable `stoat_export_cli.py` before committing.
+
+```sh
+python3 scripts/build_standalone_cli.py
+python3 scripts/build_standalone_cli.py --check
+```
+
 ## License
 
 The exporter code and documentation are free and open source under the [MIT License](LICENSE). Stoat and any exported messages remain subject to their own terms and rights.
