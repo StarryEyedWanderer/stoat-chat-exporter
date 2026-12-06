@@ -9,11 +9,14 @@ import json
 import os
 import re
 import signal
+import subprocess
 import sys
 import tempfile
 import warnings
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from html import escape
 from http.client import HTTPException
 from itertools import count
@@ -216,6 +219,16 @@ def output_path(value):
     return output.absolute()
 
 
+def open_output_folder(folder):
+    if sys.platform == "win32":
+        os.startfile(folder)
+        return None
+    launcher = "open" if sys.platform == "darwin" else "xdg-open"
+    return subprocess.Popen(
+        [launcher, str(folder)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+
 def validate_token(value):
     token = value.strip()
     if not token or any(not "!" <= character <= "~" for character in token):
@@ -408,6 +421,17 @@ def author_name(message, users, nicknames):
     return nicknames.get(user_id) or users.get(user_id) or user_id
 
 
+def collect_speakers(messages, users, nicknames, cancel):
+    speakers = {}
+    for message_id in sorted(messages):
+        check_cancelled(cancel)
+        message = messages[message_id]
+        author = message["author"]
+        if author not in speakers:
+            speakers[author] = author_name(message, users, nicknames)
+    return speakers
+
+
 def attachment_key(data):
     return data.get("_id"), data["filename"]
 
@@ -504,9 +528,10 @@ def write_text_attachment(stream, attachment, folder_name):
         stream.write(f"  [not downloaded: {attachment.error}]\n")
 
 
-def write_text(stream, transcript, folder_name, cancel):
-    channel, messages, users, nicknames, attachments = transcript
-    stream.write(f"Stoat channel {channel} | {len(messages):,} messages | UTC\n\n")
+def write_text(stream, transcript, folder_name, cancel, *, id_label):
+    _, messages, users, nicknames, attachments = transcript
+    title = id_label or "Stoat chat history"
+    stream.write(f"{title} | {len(messages):,} messages | UTC\n\n")
     for message_id in sorted(messages):
         check_cancelled(cancel)
         message = messages[message_id]
@@ -532,8 +557,10 @@ def write_text(stream, transcript, folder_name, cancel):
         stream.write("\n")
 
 
-def write_text_references(stream, transcript, folder_name, cancel):
+def write_text_references(stream, transcript, folder_name, cancel, *, id_label):
     _, _, _, _, attachments = transcript
+    if id_label:
+        stream.write(f"{id_label}\n")
     stream.write(f"Stoat attachment references | {len(attachments):,} attachments\n\n")
     for attachment in attachments.values():
         check_cancelled(cancel)
@@ -763,7 +790,7 @@ def install_export(documents, attachment_source, attachment_folder, cancel):
 
 def write_export(
     output, channel, messages, users, nicknames, report, cancel, *,
-    export_format, download, contents="both",
+    export_format, download, contents="both", include_text_id=None, dm_user=None,
 ):
     check_cancelled(cancel)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -773,7 +800,13 @@ def write_export(
     text_suffix = output.suffix
     if not text_suffix or text_suffix.lower() in (".html", ".htm"):
         text_suffix = ".txt"
-    text_writer = write_text_references if attachments_only else write_text
+    # Command-line callers keep the existing headers unless an option is supplied.
+    if include_text_id is None:
+        include_text_id = not attachments_only
+    id_label = None
+    if include_text_id:
+        id_label = f"Stoat channel {channel}" if dm_user is None else f"Stoat DM with user {dm_user}"
+    text_writer = partial(write_text_references if attachments_only else write_text, id_label=id_label)
     html_writer = write_html_references if attachments_only else write_html
     writers = {
         "text": [(text_suffix, text_writer)],
@@ -817,10 +850,7 @@ def write_export(
             return SavedExport(paths, folder, unavailable, attachment_count - unavailable)
 
 
-def export(
-    channel, token, token_header, selection, output, report, cancel, *,
-    dm_user=None, export_format="text", download=False, contents="both",
-):
+def fetch_chat(channel, token, token_header, selection, report, cancel, *, dm_user=None):
     if dm_user is not None:
         if token_header != SESSION_TOKEN:
             raise RuntimeError("Looking up a DM by user ID requires a Stoat session token.")
@@ -831,9 +861,30 @@ def export(
     messages, users, nicknames = fetch_history(
         channel, token, token_header, selection, report, cancel
     )
+    return channel, messages, users, nicknames
+
+
+def export(
+    channel, token, token_header, selection, output, report, cancel, *,
+    dm_user=None, export_format="text", download=False, contents="both",
+    include_text_id=None, select_speakers=None,
+):
+    channel, messages, users, nicknames = fetch_chat(
+        channel, token, token_header, selection, report, cancel, dm_user=dm_user,
+    )
+    if select_speakers is not None and contents != "attachments":
+        speakers = collect_speakers(messages, users, nicknames, cancel)
+        selected = set(select_speakers(speakers))
+        missing = len(selected - speakers.keys())
+        if missing:
+            report(f"Selected user IDs with no messages in this range: {missing:,}")
+        authors = (author for author in speakers if author in selected)
+        aliases = {author: f"anonymized chatter #{index}" for index, author in enumerate(authors, 1)}
+        nicknames = nicknames | aliases
     saved = write_export(
         output, channel, messages, users, nicknames, report, cancel,
         export_format=export_format, download=download, contents=contents,
+        include_text_id=include_text_id, dm_user=dm_user if include_text_id else None,
     )
     return len(messages), saved
 
@@ -901,6 +952,39 @@ def cli_token(args):
     return validate_token(token)
 
 
+def review_speakers(speakers):
+    if not speakers:
+        return ()
+    names = {
+        author: "".join(character if character.isprintable() else " " for character in name).strip() or author
+        for author, name in speakers.items()
+    }
+    occurrences = Counter(names.values())
+    total = len(names)
+    noun = "speaker" if total == 1 else "speakers"
+    print(f"{total:,} distinct {noun}", file=sys.stderr)
+    numbered = dict(enumerate(names, 1))
+    for number, author in numbered.items():
+        name = names[author]
+        label = f"{name} ({author})" if occurrences[name] > 1 else name
+        print(f"  {number}. {label}", file=sys.stderr)
+    print("Only author and reply labels change. Message text and attachments may still identify people.", file=sys.stderr)
+    while True:
+        print("Choose speaker numbers (spaces or commas), 'all', or 'cancel'. Enter alone saves as-is: ",
+              end="", file=sys.stderr, flush=True)
+        choice = input().strip().lower()
+        if choice == "all":
+            return speakers.keys()
+        if choice == "cancel":
+            raise ExportCancelled
+        if not choice:
+            return ()
+        try:
+            return [numbered[int(part)] for part in re.split(r"[\s,]+", choice)]
+        except (ValueError, KeyError):
+            print("Choose numbers from the list.", file=sys.stderr)
+
+
 class CliParser(argparse.ArgumentParser):
     json_output = False
 
@@ -920,6 +1004,7 @@ def build_parser():
             "  python3 stoat_export_cli.py CHANNEL_ID --latest 100\n"
             "  python3 stoat_export_cli.py --dm-user USER_ID --sign-in --format html\n"
             "  python3 stoat_export_cli.py CHANNEL_ID --bot --non-interactive --json\n"
+            "  python3 stoat_export_cli.py CHANNEL_ID --review-speakers --no-include-text-id\n"
             "\n"
             "Token lookup uses --token-file, then the matching environment variable,\n"
             "then a hidden prompt in a terminal. Set STOAT_SESSION_TOKEN for a session\n"
@@ -936,9 +1021,19 @@ def build_parser():
                         help="export chat text, attachments, or both (default: both)")
     parser.add_argument("--attachments", choices=("references", "download"), default="references",
                         help="keep attachment links or download the files (default: references)")
+    parser.add_argument("--include-text-id", action=argparse.BooleanOptionalAction, default=None,
+                        help="include or omit the channel or recipient user ID in text exports")
+    speakers = parser.add_mutually_exclusive_group()
+    speakers.add_argument("--review-speakers", action="store_true",
+                          help="list distinct speakers and choose whose names to anonymize before saving")
+    speakers.add_argument("--anonymize-user", action="append", type=user_id, metavar="USER_ID",
+                          help="anonymize a speaker by user ID (repeat for more speakers)")
+    speakers.add_argument("--anonymize-all", action="store_true", help="anonymize every speaker")
+    parser.add_argument("--open-output-folder", action="store_true",
+                        help="open the saved export's folder in your desktop file manager")
     parser.add_argument("--json", action="store_true", help="emit an export result as JSON on stdout")
     parser.add_argument("--bot", action="store_true", help="authenticate with a bot token")
-    parser.add_argument("--non-interactive", action="store_true", help="disable all credential prompts")
+    parser.add_argument("--non-interactive", action="store_true", help="run without prompts")
     credentials = parser.add_mutually_exclusive_group()
     credentials.add_argument("--token-file", type=Path, metavar="PATH",
                              help="read one session or bot token from a file")
@@ -969,6 +1064,15 @@ def main(argv=None):
             parser.error("--sign-in is for user accounts. Use a bot token with --bot.")
         if args.non_interactive or not sys.stdin.isatty():
             parser.error("--sign-in requires an interactive terminal")
+    select_speakers = None
+    if args.review_speakers and args.contents != "attachments":
+        if args.non_interactive or not sys.stdin.isatty():
+            parser.error("--review-speakers requires an interactive terminal. Use --anonymize-user or --anonymize-all.")
+        select_speakers = review_speakers
+    elif args.anonymize_all:
+        select_speakers = dict.keys
+    elif args.anonymize_user:
+        select_speakers = lambda _: args.anonymize_user
     by_date = args.start_date is not None or args.end_date is not None
     by_message = args.first_message is not None or args.last_message is not None
     if sum((args.latest is not None, by_date, by_message)) > 1:
@@ -1000,6 +1104,7 @@ def main(argv=None):
             args.channel, token, token_header, selection, output,
             lambda message: print(message, file=sys.stderr), Event(), dm_user=args.dm_user,
             export_format=args.format, download=args.attachments == "download", contents=args.contents,
+            include_text_id=args.include_text_id, select_speakers=select_speakers,
         )
     except EXPORT_ERRORS as error:
         message = export_error(error)
@@ -1044,6 +1149,15 @@ def main(argv=None):
     if saved.unavailable:
         details = " See the transcript for details." if saved.paths else ""
         print(f"{saved.unavailable:,} attachment downloads failed.{details}", file=sys.stderr)
+    if args.open_output_folder:
+        try:
+            process = open_output_folder(output.parent)
+            if process is not None and process.wait(timeout=1) != 0:
+                print(f"Could not open the output folder {output.parent} in a file manager.", file=sys.stderr)
+        except subprocess.TimeoutExpired:
+            pass  # Some file managers keep the launcher running while the window is open.
+        except OSError as error:
+            print(f"Could not open the output folder {output.parent}. {error}", file=sys.stderr)
     return 0
 
 

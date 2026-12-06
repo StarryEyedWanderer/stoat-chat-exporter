@@ -74,6 +74,18 @@ python3 stoat_export_cli.py CHANNEL_ID --latest 100 --contents attachments --att
 
 Omit range flags to export all readable history. The defaults are `--format text`, `--contents both`, `--attachments references`, and the `exports/stoat_channel.txt` path.
 
+Use `--review-speakers` to see the distinct speakers after fetching the selected range and choose whose author and reply labels to anonymize before saving. Use `--anonymize-user USER_ID` for each selected user or `--anonymize-all` when running without prompts. Aliases take the form `anonymized chatter #1` and match across both formats. Review message text and attachments for identifying details before sharing.
+
+Use `--include-text-id` to put the channel ID or DM recipient's user ID in the text header, and `--no-include-text-id` to omit it. With neither flag, text transcripts use the channel ID and text attachment lists omit the ID. Use `--open-output-folder` to open the export directory in your desktop file manager after saving.
+
+```sh
+# Review speaker names and omit the ID from the text transcript
+python3 stoat_export_cli.py CHANNEL_ID --latest 100 --review-speakers --no-include-text-id
+
+# Anonymize selected speakers from a script using an existing token
+python3 stoat_export_cli.py CHANNEL_ID --non-interactive --anonymize-user USER_ID --format both
+```
+
 ### Run from a local agent or trusted server
 
 The standalone CLI is designed for a process you control. It can read chat history with the permissions of its Stoat credential and write files with the permissions of the machine account running it. Keep tokens in the runner's secret store and exports in a private directory. If an agent invokes the CLI, have your application validate the channel, range, and output directory before it runs the command.
