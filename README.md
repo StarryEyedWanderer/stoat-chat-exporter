@@ -37,6 +37,8 @@ To replace speaker names, tick **Choose which speakers to anonymize before savin
 
 Tick **Show channel or user ID in text exports** to include the channel ID in the text header, or the recipient's user ID when using **Direct message**. The box starts unchecked. It applies to a text transcript or a text list of attachment references.
 
+For HTML transcripts, tick **Include profile icons, pronouns, and name colors in HTML**. The exporter embeds available profile images and uses the pronouns and server role colors visible at export time. Profile details work offline in the HTML file. Speakers you choose to anonymize use initials and neutral name styling. If you also choose **Download files** for message attachments, keep that folder beside the HTML to view those files offline.
+
 | Range | What it exports |
 | --- | --- |
 | **Latest N messages** | Up to the specified number of recent messages. The desktop app starts at 100. |
@@ -77,6 +79,8 @@ Omit range flags to export all readable history. The defaults are `--format text
 Use `--review-speakers` to see the distinct speakers after fetching the selected range and choose whose author and reply labels to anonymize before saving. Use `--anonymize-user USER_ID` for each selected user or `--anonymize-all` when running without prompts. Aliases take the form `anonymized chatter #1` and match across both formats. Review message text and attachments for identifying details before sharing.
 
 Use `--include-text-id` to put the channel ID or DM recipient's user ID in the text header, and `--no-include-text-id` to omit it. With neither flag, text transcripts use the channel ID and text attachment lists omit the ID. Use `--open-output-folder` to open the export directory in your desktop file manager after saving.
+
+Use `--include-profiles` with `--format html` or `--format both` to embed profile details in the HTML transcript.
 
 ```sh
 # Review speaker names and omit the ID from the text transcript

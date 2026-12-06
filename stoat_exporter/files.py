@@ -111,7 +111,7 @@ def install_export(documents, attachment_source, attachment_folder, cancel):
 
 def write_export(
     output, channel, messages, users, nicknames, report, cancel, *,
-    export_format, download, contents="both", include_text_id=None, dm_user=None,
+    export_format, download, contents="both", include_text_id=None, dm_user=None, profiles=None,
 ):
     check_cancelled(cancel)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -123,7 +123,7 @@ def write_export(
         text_suffix = ".txt"
     writers = [] if attachments_only and download else export_writers(
         export_format, text_suffix, channel,
-        attachments_only=attachments_only, include_text_id=include_text_id, dm_user=dm_user,
+        attachments_only=attachments_only, include_text_id=include_text_id, dm_user=dm_user, profiles=profiles,
     )
     with tempfile.TemporaryDirectory(prefix=".stoat-export-", dir=output.parent) as directory:
         staging = Path(directory)

@@ -11,7 +11,9 @@ from datetime import datetime, timedelta, timezone
 from http.client import HTTPException
 from urllib.parse import urlsplit
 
-from .api import SESSION_TOKEN, ULID, check_cancelled, fetch_history, resolve_dm_channel
+from .api import (
+    SESSION_TOKEN, ULID, check_cancelled, fetch_avatar_data, fetch_history, fetch_role_details, resolve_dm_channel,
+)
 
 
 ULID_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
@@ -37,6 +39,13 @@ class Attachment:
     local_name: str | None = None
     media_type: str = ""
     error: str | None = None
+
+
+@dataclass(frozen=True)
+class Profile:
+    avatar: str | None
+    pronouns: str
+    colour: str
 
 
 def channel_id(value):
@@ -154,7 +163,7 @@ def latest_range(value):
     return ExportRange(latest=count)
 
 
-def fetch_chat(channel, token, token_header, selection, report, cancel, *, dm_user=None):
+def fetch_chat(channel, token, token_header, selection, report, cancel, *, dm_user=None, profiles=None):
     if dm_user is not None:
         if token_header != SESSION_TOKEN:
             raise RuntimeError("Looking up a DM by user ID requires a Stoat session token.")
@@ -165,7 +174,7 @@ def fetch_chat(channel, token, token_header, selection, report, cancel, *, dm_us
     # Stoat's cursors are exclusive. The prior ULID keeps the start inclusive.
     after = adjacent_ulid(selection.first, -1) if selection.first else None
     messages, users, nicknames = fetch_history(
-        channel, token, token_header, selection, report, cancel, after=after,
+        channel, token, token_header, selection, report, cancel, after=after, profiles=profiles,
     )
     return channel, messages, users, nicknames
 
@@ -199,6 +208,45 @@ def speaker_aliases(speakers, selected):
     selected = set(selected)
     authors = (author for author in speakers if author in selected)
     return {author: f"anonymized chatter #{index}" for index, author in enumerate(authors, 1)}
+
+
+def prepare_profiles(messages, profile_data, aliases, token, token_header, report, cancel):
+    """Snapshot details for named speakers only, after anonymization is decided."""
+    profiles, avatars, server_roles = {}, {}, {}
+    authors = dict.fromkeys(message["author"] for message in messages.values() if message["author"] not in aliases)
+    for author in authors:
+        check_cancelled(cancel)
+        details = profile_data.get(author)
+        if not details:
+            continue
+        user = details.get("user", {})
+        member = details.get("member", {})
+        pronouns = member.get("pronouns")
+        if pronouns is None:
+            pronouns = user.get("pronouns")
+        avatar = member.get("avatar") or user.get("avatar")
+        if isinstance(avatar, dict) and isinstance(avatar.get("_id"), str):
+            avatar_id = avatar["_id"]
+            if avatar_id not in avatars:
+                report(f"Embedding profile icons ({len(avatars) + 1:,})...")
+                avatars[avatar_id] = fetch_avatar_data(avatar_id, cancel)
+            avatar = avatars[avatar_id]
+        else:
+            avatar = None
+
+        colour = ""
+        server = (member.get("_id") or {}).get("server")
+        if isinstance(server, str) and member.get("roles"):
+            if server not in server_roles:
+                server_roles[server] = fetch_role_details(server, token, token_header, cancel)
+            roles = server_roles[server]
+            candidates = [roles.get(role_id) for role_id in member["roles"] if isinstance(role_id, str)]
+            ranked = [role for role in candidates if isinstance(role, dict)
+                      and isinstance(role.get("rank"), int) and isinstance(role.get("colour"), str) and role["colour"]]
+            if ranked:
+                colour = min(ranked, key=lambda role: role["rank"])["colour"]
+        profiles[author] = Profile(avatar, pronouns if isinstance(pronouns, str) else "", colour)
+    return profiles
 
 
 def attachment_key(data):

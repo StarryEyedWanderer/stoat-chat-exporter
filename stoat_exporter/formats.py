@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 
+import re
 from datetime import datetime, timedelta
 from functools import partial
 from html import escape
@@ -142,6 +143,14 @@ time, .row-time, .note { color: var(--muted); font-size: .78rem; }
 IMAGE_PREVIEWS = {"image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"}
 VIDEO_PREVIEWS = {"video/mp4", "video/webm"}
 AUDIO_PREVIEWS = {"audio/mpeg", "audio/mp4", "audio/ogg", "audio/wav", "audio/webm"}
+PROFILE_STYLES = """
+.profile-avatar { background-position: center; background-size: cover; }
+.pronouns { color: var(--muted); font-size: .78rem; }
+"""
+SOLID_COLOUR = re.compile(r"#[0-9a-f]{3,8}|[a-z]{1,32}|(?:rgba?|hsla?)\([0-9.,%+ /-]+\)", re.I)
+GRADIENT_COLOUR = re.compile(r"(?:repeating-)?(?:linear|radial|conic)-gradient\([a-z0-9#%.,()+ -]+\)", re.I)
+GRADIENT_FUNCTIONS = {"rgb", "rgba", "hsl", "hsla"}
+AVATAR_DATA = re.compile(r"data:image/(?:png|jpeg|gif|webp|avif);base64,[A-Za-z0-9+/]+=*")
 
 
 def write_html_attachment(stream, attachment, folder_name):
@@ -165,14 +174,15 @@ def write_html_attachment(stream, attachment, folder_name):
     stream.write("</div>\n")
 
 
-def start_html(stream, title, summary, sidebar_details):
+def start_html(stream, title, summary, sidebar_details, profile_styles=""):
+    image_sources = "'self' file: data:" if profile_styles else "'self' file:"
     stream.write(f"""<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src 'self' file:; media-src 'self' file:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src {image_sources}; media-src 'self' file:; base-uri 'none'; form-action 'none'">
 <title>{escape(title)} · Stoat Exporter</title>
-<style>{CHAT_STYLES}</style>
+<style>{CHAT_STYLES}{profile_styles}</style>
 </head><body>
 <aside aria-label="Export details">
   <div class="brand"><span class="mark" aria-hidden="true">#</span> Stoat Exporter</div>
@@ -206,12 +216,41 @@ def write_html_references(stream, transcript, folder_name, cancel):
     close_html(stream)
 
 
-def write_html(stream, transcript, folder_name, cancel):
+def profile_css(profile, css_class):
+    styles = []
+    avatar = profile.avatar and AVATAR_DATA.fullmatch(profile.avatar)
+    if avatar:
+        styles.append(f'.avatar.profile-avatar.{css_class} {{ background-image: url("{profile.avatar}"); }}')
+    colour = profile.colour.strip()
+    if len(colour) <= 500:
+        if SOLID_COLOUR.fullmatch(colour):
+            styles.append(f".{css_class}.profile-name {{ color: {colour}; }}")
+        elif GRADIENT_COLOUR.fullmatch(colour):
+            functions = re.findall(r"([a-z][a-z-]*)\(", colour.lower())
+            if set(functions[1:]) <= GRADIENT_FUNCTIONS:
+                styles.append(
+                    f".{css_class}.profile-name {{ background-image: {colour}; background-color: #e8f0f3; "
+                    "background-clip: text; -webkit-background-clip: text; color: transparent; }"
+                )
+    return "\n".join(styles), bool(avatar)
+
+
+def write_html(stream, transcript, folder_name, cancel, *, profiles=None):
     channel, messages, users, nicknames, attachments = transcript
     sidebar_details = f"<dt>Channel ID</dt><dd><code>{escape(channel)}</code></dd>"
     if attachments is not None:
         sidebar_details += f"<dt>Attachments</dt><dd>{len(attachments):,} unique references</dd>"
-    start_html(stream, "Chat history", f"{len(messages):,} messages · UTC", sidebar_details)
+    profile_classes, avatar_authors = {}, set()
+    profile_styles = [PROFILE_STYLES] if profiles else []
+    for index, (user, profile) in enumerate((profiles or {}).items()):
+        check_cancelled(cancel)
+        css_class = f"profile-{index}"
+        style, has_avatar = profile_css(profile, css_class)
+        profile_classes[user] = css_class
+        profile_styles.append(style)
+        if has_avatar:
+            avatar_authors.add(user)
+    start_html(stream, "Chat history", f"{len(messages):,} messages · UTC", sidebar_details, "\n".join(profile_styles))
     if not messages:
         stream.write('<p class="empty">No messages in this export.</p>\n')
     previous_author = None
@@ -234,10 +273,19 @@ def write_html(stream, transcript, folder_name, cancel):
         css_class = "message group" if group else "message"
         stream.write(f'<article class="{css_class}" id="message-{escape(message_id)}">')
         if group:
-            initials = "".join(word[0] for word in author.split()[:2]).upper() or "?"
-            color = sum(map(ord, message["author"])) % 4
-            stream.write(f'<div class="avatar c{color}" aria-hidden="true">{escape(initials)}</div>')
-            stream.write(f'<div class="body"><div class="sender"><strong>{escape(author)}</strong>{timestamp}</div>')
+            user = message["author"]
+            css_profile = profile_classes.get(user)
+            if user in avatar_authors:
+                stream.write(f'<div class="avatar profile-avatar {css_profile}" aria-hidden="true"></div>')
+            else:
+                initials = "".join(word[0] for word in author.split()[:2]).upper() or "?"
+                color = sum(map(ord, user)) % 4
+                stream.write(f'<div class="avatar c{color}" aria-hidden="true">{escape(initials)}</div>')
+            name_class = f' class="profile-name {css_profile}"' if css_profile else ""
+            stream.write(f'<div class="body"><div class="sender"><strong{name_class}>{escape(author)}</strong>')
+            if css_profile and profiles[user].pronouns:
+                stream.write(f'<span class="pronouns">{escape(profiles[user].pronouns)}</span>')
+            stream.write(f'{timestamp}</div>')
         else:
             stream.write(f'<div class="row-time">{timestamp}</div><div class="body">')
         for reply_id in message.get("replies") or []:
@@ -261,7 +309,7 @@ def write_html(stream, transcript, folder_name, cancel):
     close_html(stream)
 
 
-def export_writers(export_format, text_suffix, channel, *, attachments_only, include_text_id, dm_user):
+def export_writers(export_format, text_suffix, channel, *, attachments_only, include_text_id, dm_user, profiles=None):
     """Choose renderers that write to a text stream with a caller-supplied attachment path."""
     # Command-line callers keep the existing headers unless an option is supplied.
     if include_text_id is None:
@@ -270,7 +318,7 @@ def export_writers(export_format, text_suffix, channel, *, attachments_only, inc
     if include_text_id:
         id_label = f"Stoat channel {channel}" if dm_user is None else f"Stoat DM with user {dm_user}"
     text_writer = partial(write_text_references if attachments_only else write_text, id_label=id_label)
-    html_writer = write_html_references if attachments_only else write_html
+    html_writer = write_html_references if attachments_only else partial(write_html, profiles=profiles)
     return {
         "text": [(text_suffix, text_writer)],
         "html": [(".html", html_writer)],

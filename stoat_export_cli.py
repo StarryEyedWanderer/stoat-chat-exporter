@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from base64 import b64encode
 from collections import Counter
 from dataclasses import dataclass
 from dataclasses import dataclass, field
@@ -37,6 +38,8 @@ import warnings
 
 API = "https://api.stoat.chat"
 FILE_API = "https://cdn.stoatusercontent.com"
+AVATAR_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"}
+MAX_AVATAR_BYTES = 1024 * 1024
 ULID = r"[0-7][0-9A-HJKMNP-TV-Z]{25}"
 SESSION_TOKEN = "X-Session-Token"
 BOT_TOKEN = "X-Bot-Token"
@@ -208,7 +211,7 @@ def fetch_page(channel, token, token_header, before, after, limit, cancel):
     )
 
 
-def fetch_history(channel, token, token_header, selection, report, cancel, *, after=None):
+def fetch_history(channel, token, token_header, selection, report, cancel, *, after=None, profiles=None):
     messages, users, nicknames = {}, {}, {}
     before = selection.stop
     while True:
@@ -232,9 +235,13 @@ def fetch_history(channel, token, token_header, selection, report, cancel, *, af
                 break
         for user in page.get("users") or []:
             users.setdefault(user["_id"], user.get("display_name") or user["username"])
+            if profiles is not None:
+                profiles.setdefault(user["_id"], {}).setdefault("user", user)
         for member in page.get("members") or []:
             if member.get("nickname"):
                 nicknames.setdefault(member["_id"]["user"], member["nickname"])
+            if profiles is not None:
+                profiles.setdefault(member["_id"]["user"], {}).setdefault("member", member)
 
         report(f"Fetched {len(messages):,} messages")
         if len(messages) == selection.latest or (selection.first and oldest <= selection.first):
@@ -243,6 +250,40 @@ def fetch_history(channel, token, token_header, selection, report, cancel, *, af
         if cancel.wait(0.75):
             raise ExportCancelled
     return messages, users, nicknames
+
+
+def fetch_role_details(server, token, token_header, cancel):
+    if not isinstance(server, str) or not re.fullmatch(ULID, server):
+        return {}
+    try:
+        details = fetch_json(f"/servers/{server}", token, token_header, cancel, "Server details unavailable.")
+    except (OSError, RuntimeError, HTTPException, ValueError):
+        return {}
+    roles = details.get("roles") if isinstance(details, dict) else None
+    return roles if isinstance(roles, dict) else {}
+
+
+def fetch_avatar_data(avatar_id, cancel):
+    """Fetch a bounded raster thumbnail from Stoat's CDN without credentials."""
+    if not isinstance(avatar_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", avatar_id):
+        return None
+    check_cancelled(cancel)
+    request = Request(f"{FILE_API}/avatars/{avatar_id}", headers={"User-Agent": USER_AGENT})
+    try:
+        with build_opener(NoRedirect()).open(request, timeout=8) as response:
+            mime = response.headers.get_content_type()
+            if mime not in AVATAR_TYPES:
+                return None
+            data = response.read(MAX_AVATAR_BYTES + 1)
+    except HTTPError as error:
+        error.close()
+        return None
+    except (OSError, HTTPException):
+        return None
+    check_cancelled(cancel)
+    if 0 < len(data) <= MAX_AVATAR_BYTES:
+        return f"data:{mime};base64,{b64encode(data).decode('ascii')}"
+    return None
 
 
 def attachment_url(identifier, filename):
@@ -318,6 +359,13 @@ class Attachment:
     local_name: str | None = None
     media_type: str = ""
     error: str | None = None
+
+
+@dataclass(frozen=True)
+class Profile:
+    avatar: str | None
+    pronouns: str
+    colour: str
 
 
 def channel_id(value):
@@ -435,7 +483,7 @@ def latest_range(value):
     return ExportRange(latest=count)
 
 
-def fetch_chat(channel, token, token_header, selection, report, cancel, *, dm_user=None):
+def fetch_chat(channel, token, token_header, selection, report, cancel, *, dm_user=None, profiles=None):
     if dm_user is not None:
         if token_header != SESSION_TOKEN:
             raise RuntimeError("Looking up a DM by user ID requires a Stoat session token.")
@@ -446,7 +494,7 @@ def fetch_chat(channel, token, token_header, selection, report, cancel, *, dm_us
     # Stoat's cursors are exclusive. The prior ULID keeps the start inclusive.
     after = adjacent_ulid(selection.first, -1) if selection.first else None
     messages, users, nicknames = fetch_history(
-        channel, token, token_header, selection, report, cancel, after=after,
+        channel, token, token_header, selection, report, cancel, after=after, profiles=profiles,
     )
     return channel, messages, users, nicknames
 
@@ -480,6 +528,45 @@ def speaker_aliases(speakers, selected):
     selected = set(selected)
     authors = (author for author in speakers if author in selected)
     return {author: f"anonymized chatter #{index}" for index, author in enumerate(authors, 1)}
+
+
+def prepare_profiles(messages, profile_data, aliases, token, token_header, report, cancel):
+    """Snapshot details for named speakers only, after anonymization is decided."""
+    profiles, avatars, server_roles = {}, {}, {}
+    authors = dict.fromkeys(message["author"] for message in messages.values() if message["author"] not in aliases)
+    for author in authors:
+        check_cancelled(cancel)
+        details = profile_data.get(author)
+        if not details:
+            continue
+        user = details.get("user", {})
+        member = details.get("member", {})
+        pronouns = member.get("pronouns")
+        if pronouns is None:
+            pronouns = user.get("pronouns")
+        avatar = member.get("avatar") or user.get("avatar")
+        if isinstance(avatar, dict) and isinstance(avatar.get("_id"), str):
+            avatar_id = avatar["_id"]
+            if avatar_id not in avatars:
+                report(f"Embedding profile icons ({len(avatars) + 1:,})...")
+                avatars[avatar_id] = fetch_avatar_data(avatar_id, cancel)
+            avatar = avatars[avatar_id]
+        else:
+            avatar = None
+
+        colour = ""
+        server = (member.get("_id") or {}).get("server")
+        if isinstance(server, str) and member.get("roles"):
+            if server not in server_roles:
+                server_roles[server] = fetch_role_details(server, token, token_header, cancel)
+            roles = server_roles[server]
+            candidates = [roles.get(role_id) for role_id in member["roles"] if isinstance(role_id, str)]
+            ranked = [role for role in candidates if isinstance(role, dict)
+                      and isinstance(role.get("rank"), int) and isinstance(role.get("colour"), str) and role["colour"]]
+            if ranked:
+                colour = min(ranked, key=lambda role: role["rank"])["colour"]
+        profiles[author] = Profile(avatar, pronouns if isinstance(pronouns, str) else "", colour)
+    return profiles
 
 
 def attachment_key(data):
@@ -628,6 +715,14 @@ time, .row-time, .note { color: var(--muted); font-size: .78rem; }
 IMAGE_PREVIEWS = {"image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"}
 VIDEO_PREVIEWS = {"video/mp4", "video/webm"}
 AUDIO_PREVIEWS = {"audio/mpeg", "audio/mp4", "audio/ogg", "audio/wav", "audio/webm"}
+PROFILE_STYLES = """
+.profile-avatar { background-position: center; background-size: cover; }
+.pronouns { color: var(--muted); font-size: .78rem; }
+"""
+SOLID_COLOUR = re.compile(r"#[0-9a-f]{3,8}|[a-z]{1,32}|(?:rgba?|hsla?)\([0-9.,%+ /-]+\)", re.I)
+GRADIENT_COLOUR = re.compile(r"(?:repeating-)?(?:linear|radial|conic)-gradient\([a-z0-9#%.,()+ -]+\)", re.I)
+GRADIENT_FUNCTIONS = {"rgb", "rgba", "hsl", "hsla"}
+AVATAR_DATA = re.compile(r"data:image/(?:png|jpeg|gif|webp|avif);base64,[A-Za-z0-9+/]+=*")
 
 
 def write_html_attachment(stream, attachment, folder_name):
@@ -651,14 +746,15 @@ def write_html_attachment(stream, attachment, folder_name):
     stream.write("</div>\n")
 
 
-def start_html(stream, title, summary, sidebar_details):
+def start_html(stream, title, summary, sidebar_details, profile_styles=""):
+    image_sources = "'self' file: data:" if profile_styles else "'self' file:"
     stream.write(f"""<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src 'self' file:; media-src 'self' file:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src {image_sources}; media-src 'self' file:; base-uri 'none'; form-action 'none'">
 <title>{escape(title)} · Stoat Exporter</title>
-<style>{CHAT_STYLES}</style>
+<style>{CHAT_STYLES}{profile_styles}</style>
 </head><body>
 <aside aria-label="Export details">
   <div class="brand"><span class="mark" aria-hidden="true">#</span> Stoat Exporter</div>
@@ -692,12 +788,41 @@ def write_html_references(stream, transcript, folder_name, cancel):
     close_html(stream)
 
 
-def write_html(stream, transcript, folder_name, cancel):
+def profile_css(profile, css_class):
+    styles = []
+    avatar = profile.avatar and AVATAR_DATA.fullmatch(profile.avatar)
+    if avatar:
+        styles.append(f'.avatar.profile-avatar.{css_class} {{ background-image: url("{profile.avatar}"); }}')
+    colour = profile.colour.strip()
+    if len(colour) <= 500:
+        if SOLID_COLOUR.fullmatch(colour):
+            styles.append(f".{css_class}.profile-name {{ color: {colour}; }}")
+        elif GRADIENT_COLOUR.fullmatch(colour):
+            functions = re.findall(r"([a-z][a-z-]*)\(", colour.lower())
+            if set(functions[1:]) <= GRADIENT_FUNCTIONS:
+                styles.append(
+                    f".{css_class}.profile-name {{ background-image: {colour}; background-color: #e8f0f3; "
+                    "background-clip: text; -webkit-background-clip: text; color: transparent; }"
+                )
+    return "\n".join(styles), bool(avatar)
+
+
+def write_html(stream, transcript, folder_name, cancel, *, profiles=None):
     channel, messages, users, nicknames, attachments = transcript
     sidebar_details = f"<dt>Channel ID</dt><dd><code>{escape(channel)}</code></dd>"
     if attachments is not None:
         sidebar_details += f"<dt>Attachments</dt><dd>{len(attachments):,} unique references</dd>"
-    start_html(stream, "Chat history", f"{len(messages):,} messages · UTC", sidebar_details)
+    profile_classes, avatar_authors = {}, set()
+    profile_styles = [PROFILE_STYLES] if profiles else []
+    for index, (user, profile) in enumerate((profiles or {}).items()):
+        check_cancelled(cancel)
+        css_class = f"profile-{index}"
+        style, has_avatar = profile_css(profile, css_class)
+        profile_classes[user] = css_class
+        profile_styles.append(style)
+        if has_avatar:
+            avatar_authors.add(user)
+    start_html(stream, "Chat history", f"{len(messages):,} messages · UTC", sidebar_details, "\n".join(profile_styles))
     if not messages:
         stream.write('<p class="empty">No messages in this export.</p>\n')
     previous_author = None
@@ -720,10 +845,19 @@ def write_html(stream, transcript, folder_name, cancel):
         css_class = "message group" if group else "message"
         stream.write(f'<article class="{css_class}" id="message-{escape(message_id)}">')
         if group:
-            initials = "".join(word[0] for word in author.split()[:2]).upper() or "?"
-            color = sum(map(ord, message["author"])) % 4
-            stream.write(f'<div class="avatar c{color}" aria-hidden="true">{escape(initials)}</div>')
-            stream.write(f'<div class="body"><div class="sender"><strong>{escape(author)}</strong>{timestamp}</div>')
+            user = message["author"]
+            css_profile = profile_classes.get(user)
+            if user in avatar_authors:
+                stream.write(f'<div class="avatar profile-avatar {css_profile}" aria-hidden="true"></div>')
+            else:
+                initials = "".join(word[0] for word in author.split()[:2]).upper() or "?"
+                color = sum(map(ord, user)) % 4
+                stream.write(f'<div class="avatar c{color}" aria-hidden="true">{escape(initials)}</div>')
+            name_class = f' class="profile-name {css_profile}"' if css_profile else ""
+            stream.write(f'<div class="body"><div class="sender"><strong{name_class}>{escape(author)}</strong>')
+            if css_profile and profiles[user].pronouns:
+                stream.write(f'<span class="pronouns">{escape(profiles[user].pronouns)}</span>')
+            stream.write(f'{timestamp}</div>')
         else:
             stream.write(f'<div class="row-time">{timestamp}</div><div class="body">')
         for reply_id in message.get("replies") or []:
@@ -747,7 +881,7 @@ def write_html(stream, transcript, folder_name, cancel):
     close_html(stream)
 
 
-def export_writers(export_format, text_suffix, channel, *, attachments_only, include_text_id, dm_user):
+def export_writers(export_format, text_suffix, channel, *, attachments_only, include_text_id, dm_user, profiles=None):
     """Choose renderers that write to a text stream with a caller-supplied attachment path."""
     # Command-line callers keep the existing headers unless an option is supplied.
     if include_text_id is None:
@@ -756,7 +890,7 @@ def export_writers(export_format, text_suffix, channel, *, attachments_only, inc
     if include_text_id:
         id_label = f"Stoat channel {channel}" if dm_user is None else f"Stoat DM with user {dm_user}"
     text_writer = partial(write_text_references if attachments_only else write_text, id_label=id_label)
-    html_writer = write_html_references if attachments_only else write_html
+    html_writer = write_html_references if attachments_only else partial(write_html, profiles=profiles)
     return {
         "text": [(text_suffix, text_writer)],
         "html": [(".html", html_writer)],
@@ -858,7 +992,7 @@ def install_export(documents, attachment_source, attachment_folder, cancel):
 
 def write_export(
     output, channel, messages, users, nicknames, report, cancel, *,
-    export_format, download, contents="both", include_text_id=None, dm_user=None,
+    export_format, download, contents="both", include_text_id=None, dm_user=None, profiles=None,
 ):
     check_cancelled(cancel)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -870,7 +1004,7 @@ def write_export(
         text_suffix = ".txt"
     writers = [] if attachments_only and download else export_writers(
         export_format, text_suffix, channel,
-        attachments_only=attachments_only, include_text_id=include_text_id, dm_user=dm_user,
+        attachments_only=attachments_only, include_text_id=include_text_id, dm_user=dm_user, profiles=profiles,
     )
     with tempfile.TemporaryDirectory(prefix=".stoat-export-", dir=output.parent) as directory:
         staging = Path(directory)
@@ -1037,6 +1171,8 @@ def build_parser():
                         help="keep attachment links or download the files (default: references)")
     parser.add_argument("--include-text-id", action=argparse.BooleanOptionalAction, default=None,
                         help="include or omit the channel or recipient user ID in text exports")
+    parser.add_argument("--include-profiles", action="store_true",
+                        help="embed profile icons, pronouns, and role colors in HTML transcripts")
     speakers = parser.add_mutually_exclusive_group()
     speakers.add_argument("--review-speakers", action="store_true",
                           help="list distinct speakers and choose whose names to anonymize before saving")
@@ -1065,22 +1201,25 @@ def build_parser():
 def export(
     channel, token, token_header, selection, output, report, cancel, *,
     dm_user=None, export_format="text", download=False, contents="both",
-    include_text_id=None, select_speakers=None,
+    include_text_id=None, select_speakers=None, include_profiles=False,
 ):
+    profile_data = {} if include_profiles and export_format != "text" and contents != "attachments" else None
     channel, messages, users, nicknames = fetch_chat(
-        channel, token, token_header, selection, report, cancel, dm_user=dm_user,
+        channel, token, token_header, selection, report, cancel, dm_user=dm_user, profiles=profile_data,
     )
+    aliases = {}
     if select_speakers is not None and contents != "attachments":
         speakers = collect_speakers(messages, users, nicknames, cancel)
         selected = set(select_speakers(speakers))
         missing = len(selected - speakers.keys())
         if missing:
             report(f"Selected user IDs with no messages in this range: {missing:,}")
-        nicknames = nicknames | speaker_aliases(speakers, selected)
+        aliases = speaker_aliases(speakers, selected)
+    profiles = prepare_profiles(messages, profile_data, aliases, token, token_header, report, cancel) if profile_data else None
     saved = write_export(
-        output, channel, messages, users, nicknames, report, cancel,
+        output, channel, messages, users, nicknames | aliases, report, cancel,
         export_format=export_format, download=download, contents=contents,
-        include_text_id=include_text_id, dm_user=dm_user if include_text_id else None,
+        include_text_id=include_text_id, dm_user=dm_user if include_text_id else None, profiles=profiles,
     )
     return len(messages), saved
 
@@ -1141,7 +1280,7 @@ def main(argv=None):
             args.channel, token, token_header, selection, output,
             lambda message: print(message, file=sys.stderr), Event(), dm_user=args.dm_user,
             export_format=args.format, download=args.attachments == "download", contents=args.contents,
-            include_text_id=args.include_text_id, select_speakers=select_speakers,
+            include_text_id=args.include_text_id, select_speakers=select_speakers, include_profiles=args.include_profiles,
         )
     except EXPORT_ERRORS as error:
         message = export_error(error)

@@ -18,7 +18,7 @@ from .api import (
 )
 from .core import (
     CONTENT_CHOICES, EXPORT_ERRORS, FORMAT_CHOICES, ExportRange, channel_id, collect_speakers,
-    date_range, export_error, fetch_chat, latest_range, message_range, speaker_aliases, user_id,
+    date_range, export_error, fetch_chat, latest_range, message_range, prepare_profiles, speaker_aliases, user_id,
 )
 from .files import DEFAULT_OUTPUT, open_output_folder, output_path, write_export
 
@@ -365,6 +365,7 @@ def launch_gui():
     attachment_mode = tk.StringVar(value="References only")
     review_names = tk.BooleanVar(value=False)
     include_text_id = tk.BooleanVar(value=False)
+    include_profiles = tk.BooleanVar(value=False)
 
     def attachments_enabled():
         return output_contents.get() != "Text"
@@ -377,6 +378,9 @@ def launch_gui():
 
     def text_output_enabled():
         return format_enabled() and output_format.get() != "HTML"
+
+    def profiles_enabled():
+        return transcript_enabled() and output_format.get() != "Raw text"
 
     choice_row(destination, 1, "Format", output_format, FORMAT_CHOICES, format_enabled)
     choice_row(destination, 2, "Contents", output_contents, CONTENT_CHOICES)
@@ -396,6 +400,12 @@ def launch_gui():
     )
     text_id_checkbox.grid(row=6, column=1, columnspan=2, sticky="w")
     controls.append((text_id_checkbox, text_output_enabled))
+    profiles_checkbox = ttk.Checkbutton(
+        destination, text="Include profile icons, pronouns, and name colors in HTML",
+        variable=include_profiles, style="Card.TCheckbutton",
+    )
+    profiles_checkbox.grid(row=7, column=1, columnspan=2, sticky="w")
+    controls.append((profiles_checkbox, profiles_enabled))
 
     def browse():
         try:
@@ -506,17 +516,21 @@ def launch_gui():
 
     def prepare_export(
         channel, recipient, token, token_header, selection,
-        output, format_name, contents, download, review, show_text_id, report, signal,
+        output, format_name, contents, download, review, show_text_id, show_profiles, report, signal,
     ):
+        profile_data = {} if show_profiles else None
         channel, messages, users, nicknames = fetch_chat(
-            channel, token, token_header, selection, report, signal, dm_user=recipient,
+            channel, token, token_header, selection, report, signal, dm_user=recipient, profiles=profile_data,
         )
 
         def save(aliases, report, signal):
+            profiles = prepare_profiles(
+                messages, profile_data, aliases, token, token_header, report, signal,
+            ) if profile_data else None
             saved = write_export(
                 output, channel, messages, users, nicknames | aliases, report, signal,
                 export_format=format_name, contents=contents, download=download,
-                include_text_id=show_text_id, dm_user=recipient,
+                include_text_id=show_text_id, dm_user=recipient, profiles=profiles,
             )
             return "saved", (contents, (len(messages), saved))
 
@@ -695,6 +709,7 @@ def launch_gui():
             FORMAT_CHOICES[output_format.get()], contents,
             attachment_mode.get() == "Download files", transcript_enabled() and review_names.get(),
             text_output_enabled() and include_text_id.get(),
+            profiles_enabled() and include_profiles.get(),
         )
         start_task(
             "Connecting to Stoat...", run_export_job, job, can_cancel=True,
