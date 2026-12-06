@@ -28,6 +28,7 @@ class SavedExport:
     attachment_folder: Path | None
     unavailable: int
     attachment_count: int = 0
+    embedded: bool = False
 
 
 def output_path(value):
@@ -111,28 +112,38 @@ def install_export(documents, attachment_source, attachment_folder, cancel):
 
 def write_export(
     output, channel, messages, users, nicknames, report, cancel, *,
-    export_format, download, contents="both", include_text_id=None, dm_user=None,
+    export_format, download, contents="both", include_text_id=None, dm_user=None, profiles=None, embed=False,
 ):
     check_cancelled(cancel)
-    output.parent.mkdir(parents=True, exist_ok=True)
     include_attachments = contents != "text"
-    download = download and include_attachments
+    embed = embed and include_attachments
+    if embed and export_format == "text":
+        raise ValueError("Embedding attachments requires HTML output.")
+    download = download and include_attachments and not embed
+    output.parent.mkdir(parents=True, exist_ok=True)
     attachments_only = contents == "attachments"
     text_suffix = output.suffix
     if not text_suffix or text_suffix.lower() in (".html", ".htm"):
         text_suffix = ".txt"
-    writers = [] if attachments_only and download else export_writers(
-        export_format, text_suffix, channel,
-        attachments_only=attachments_only, include_text_id=include_text_id, dm_user=dm_user,
-    )
     with tempfile.TemporaryDirectory(prefix=".stoat-export-", dir=output.parent) as directory:
         staging = Path(directory)
-        attachment_source = staging / "attachments" if download else None
+        attachment_source = staging / "attachments" if download or embed else None
+
+        def open_attachment(name):
+            return (attachment_source / name).open("rb")
+
+        writers = [] if attachments_only and download else export_writers(
+            export_format, text_suffix, channel, attachments_only=attachments_only,
+            include_text_id=include_text_id, dm_user=dm_user, profiles=profiles,
+            open_embedded=open_attachment if embed else None,
+        )
         attachments = prepare_attachments(messages, attachment_source, report, cancel) if include_attachments else None
         transcript = channel, messages, users, nicknames, attachments
         attachment_count = len(attachments) if attachments is not None else 0
         unavailable = sum(attachment.error is not None for attachment in (attachments or {}).values())
-        if not writers:
+        if embed:
+            report("Embedding attachments in HTML...")
+        elif not writers:
             report("Saving attachments...")
         elif attachments_only:
             report("Writing attachment references...")
@@ -157,4 +168,4 @@ def write_export(
                 install_export(documents, attachment_source, folder, cancel)
             except FileExistsError:
                 continue
-            return SavedExport(paths, folder, unavailable, attachment_count - unavailable)
+            return SavedExport(paths, folder, unavailable, attachment_count - unavailable, embed)

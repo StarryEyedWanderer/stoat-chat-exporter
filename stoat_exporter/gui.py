@@ -18,7 +18,7 @@ from .api import (
 )
 from .core import (
     CONTENT_CHOICES, EXPORT_ERRORS, FORMAT_CHOICES, ExportRange, channel_id, collect_speakers,
-    date_range, export_error, fetch_chat, latest_range, message_range, speaker_aliases, user_id,
+    date_range, export_error, fetch_chat, latest_range, message_range, prepare_profiles, speaker_aliases, user_id,
 )
 from .files import DEFAULT_OUTPUT, open_output_folder, output_path, write_export
 
@@ -365,9 +365,13 @@ def launch_gui():
     attachment_mode = tk.StringVar(value="References only")
     review_names = tk.BooleanVar(value=False)
     include_text_id = tk.BooleanVar(value=False)
+    include_profiles = tk.BooleanVar(value=False)
 
     def attachments_enabled():
         return output_contents.get() != "Text"
+
+    def embed_selected():
+        return attachments_enabled() and attachment_mode.get() == "Embed in HTML"
 
     def format_enabled():
         return output_contents.get() != "Attachments" or attachment_mode.get() != "Download files"
@@ -378,10 +382,13 @@ def launch_gui():
     def text_output_enabled():
         return format_enabled() and output_format.get() != "HTML"
 
-    choice_row(destination, 1, "Format", output_format, FORMAT_CHOICES, format_enabled)
+    def profiles_enabled():
+        return transcript_enabled() and output_format.get() != "Raw text"
+
+    format_buttons = choice_row(destination, 1, "Format", output_format, FORMAT_CHOICES, format_enabled)
     choice_row(destination, 2, "Contents", output_contents, CONTENT_CHOICES)
     choice_row(destination, 3, "Attachments", attachment_mode,
-               ("References only", "Download files"), attachments_enabled)
+               ("References only", "Download files", "Embed in HTML"), attachments_enabled)
     output_value = tk.StringVar(value=str(DEFAULT_OUTPUT.with_suffix("")))
     entry(destination, 4, "Output path", output_value)
     speaker_review = ttk.Checkbutton(
@@ -396,6 +403,12 @@ def launch_gui():
     )
     text_id_checkbox.grid(row=6, column=1, columnspan=2, sticky="w")
     controls.append((text_id_checkbox, text_output_enabled))
+    profiles_checkbox = ttk.Checkbutton(
+        destination, text="Include profile icons, pronouns, and name colors in HTML",
+        variable=include_profiles, style="Card.TCheckbutton",
+    )
+    profiles_checkbox.grid(row=7, column=1, columnspan=2, sticky="w")
+    controls.append((profiles_checkbox, profiles_enabled))
 
     def browse():
         try:
@@ -463,6 +476,9 @@ def launch_gui():
         if dm_selected() and bot_selected():
             token_kind.set("Session")
             return
+        if embed_selected() and output_format.get() == "Raw text":
+            output_format.set("HTML")
+            return
         if session_selected():
             bot_visible.set(False)
         else:
@@ -472,6 +488,8 @@ def launch_gui():
             widget.state(["!disabled"] if enabled else ["disabled"])
         if dm_selected():
             token_buttons["Bot"].state(["disabled"])
+        if embed_selected():
+            format_buttons["Raw text"].state(["disabled"])
 
     def set_running(running, can_cancel=False):
         refresh_controls()
@@ -506,17 +524,21 @@ def launch_gui():
 
     def prepare_export(
         channel, recipient, token, token_header, selection,
-        output, format_name, contents, download, review, show_text_id, report, signal,
+        output, format_name, contents, download, embed, review, show_text_id, show_profiles, report, signal,
     ):
+        profile_data = {} if show_profiles else None
         channel, messages, users, nicknames = fetch_chat(
-            channel, token, token_header, selection, report, signal, dm_user=recipient,
+            channel, token, token_header, selection, report, signal, dm_user=recipient, profiles=profile_data,
         )
 
         def save(aliases, report, signal):
+            profiles = prepare_profiles(
+                messages, profile_data, aliases, token, token_header, report, signal,
+            ) if profile_data else None
             saved = write_export(
                 output, channel, messages, users, nicknames | aliases, report, signal,
                 export_format=format_name, contents=contents, download=download,
-                include_text_id=show_text_id, dm_user=recipient,
+                include_text_id=show_text_id, dm_user=recipient, profiles=profiles, embed=embed,
             )
             return "saved", (contents, (len(messages), saved))
 
@@ -619,7 +641,8 @@ def launch_gui():
                     status.set(f"Saved {saved.attachment_count:,} files to {saved.attachment_folder.name}/")
                 else:
                     if contents == "attachments":
-                        summary = f"{saved.attachment_count:,} attachment references"
+                        noun = "embedded attachments" if saved.embedded else "attachment references"
+                        summary = f"{saved.attachment_count:,} {noun}"
                     else:
                         noun = "message" if total == 1 else "messages"
                         summary = f"{total:,} {noun}"
@@ -693,8 +716,10 @@ def launch_gui():
         job = partial(
             prepare_export, channel, recipient, token, token_header, selection, output,
             FORMAT_CHOICES[output_format.get()], contents,
-            attachment_mode.get() == "Download files", transcript_enabled() and review_names.get(),
+            attachment_mode.get() == "Download files", embed_selected(),
+            transcript_enabled() and review_names.get(),
             text_output_enabled() and include_text_id.get(),
+            profiles_enabled() and include_profiles.get(),
         )
         start_task(
             "Connecting to Stoat...", run_export_job, job, can_cancel=True,

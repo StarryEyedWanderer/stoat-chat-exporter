@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 
+import re
+from base64 import b64encode
 from datetime import datetime, timedelta
 from functools import partial
 from html import escape
@@ -13,17 +15,18 @@ from .api import check_cancelled
 from .core import attachment_key, author_name, message_time
 
 
-def write_text_attachment(stream, attachment, folder_name):
+def write_text_attachment(stream, attachment, folder_name, embedded=False):
     stream.write(f"[attachment: {attachment.name}]\n")
     if attachment.local_name:
-        stream.write(f"  {folder_name}/{attachment.local_name}\n")
+        location = f"Embedded in {folder_name}.html" if embedded else f"{folder_name}/{attachment.local_name}"
+        stream.write(f"  {location}\n")
     elif attachment.url:
         stream.write(f"  {attachment.url}\n")
     if attachment.error:
         stream.write(f"  [not downloaded: {attachment.error}]\n")
 
 
-def write_text(stream, transcript, folder_name, cancel, *, id_label):
+def write_text(stream, transcript, folder_name, cancel, *, id_label, embedded=False):
     _, messages, users, nicknames, attachments = transcript
     title = id_label or "Stoat chat history"
     stream.write(f"{title} | {len(messages):,} messages | UTC\n\n")
@@ -45,21 +48,21 @@ def write_text(stream, transcript, folder_name, cancel, *, id_label):
             stream.write(f"[system: {message['system']['type']}]\n")
         if attachments:
             for data in message.get("attachments") or []:
-                write_text_attachment(stream, attachments[attachment_key(data)], folder_name)
+                write_text_attachment(stream, attachments[attachment_key(data)], folder_name, embedded)
         for embed in message.get("embeds") or []:
             label = embed.get("url") or embed.get("title") or embed.get("type", "unknown")
             stream.write(f"[embed: {label}]\n")
         stream.write("\n")
 
 
-def write_text_references(stream, transcript, folder_name, cancel, *, id_label):
+def write_text_references(stream, transcript, folder_name, cancel, *, id_label, embedded=False):
     _, _, _, _, attachments = transcript
     if id_label:
         stream.write(f"{id_label}\n")
     stream.write(f"Stoat attachment references | {len(attachments):,} attachments\n\n")
     for attachment in attachments.values():
         check_cancelled(cancel)
-        write_text_attachment(stream, attachment, folder_name)
+        write_text_attachment(stream, attachment, folder_name, embedded)
         stream.write("\n")
     if not attachments:
         stream.write("No attachments in this export.\n")
@@ -142,9 +145,52 @@ time, .row-time, .note { color: var(--muted); font-size: .78rem; }
 IMAGE_PREVIEWS = {"image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"}
 VIDEO_PREVIEWS = {"video/mp4", "video/webm"}
 AUDIO_PREVIEWS = {"audio/mpeg", "audio/mp4", "audio/ogg", "audio/wav", "audio/webm"}
+PROFILE_STYLES = """
+.profile-avatar { background-position: center; background-size: cover; }
+.pronouns { color: var(--muted); font-size: .78rem; }
+"""
+SOLID_COLOUR = re.compile(r"#[0-9a-f]{3,8}|[a-z]{1,32}|(?:rgba?|hsla?)\([0-9.,%+ /-]+\)", re.I)
+GRADIENT_COLOUR = re.compile(r"(?:repeating-)?(?:linear|radial|conic)-gradient\([a-z0-9#%.,()+ -]+\)", re.I)
+GRADIENT_FUNCTIONS = {"rgb", "rgba", "hsl", "hsla"}
+AVATAR_DATA = re.compile(r"data:image/(?:png|jpeg|gif|webp|avif);base64,[A-Za-z0-9+/]+=*")
 
 
-def write_html_attachment(stream, attachment, folder_name):
+def write_embedded_attachment(stream, attachment, open_embedded, embedded_ids, cancel):
+    name = escape(attachment.name)
+    key = attachment.local_name
+    if key in embedded_ids:
+        stream.write(f'<div class="attachment"><a href="#{embedded_ids[key]}">{name}</a></div>\n')
+        return
+
+    anchor = f"attachment-{len(embedded_ids) + 1}"
+    embedded_ids[key] = anchor
+    content_type = attachment.media_type
+    if content_type in IMAGE_PREVIEWS:
+        start, end = f'<img alt="{name}" loading="lazy" src="', '\">'
+    elif content_type in VIDEO_PREVIEWS:
+        start, end = f'<video controls preload="none" aria-label="{name}" src="', '\"></video>'
+    elif content_type in AUDIO_PREVIEWS:
+        start, end = f'<audio controls preload="none" aria-label="{name}" src="', '\"></audio>'
+    else:
+        content_type = "application/octet-stream"
+        start, end = f'<a download="{name}" href="', f'\">{name}</a>'
+
+    stream.write(f'<div class="attachment" id="{anchor}">{start}data:{content_type};base64,')
+    with open_embedded(key) as source:
+        # Use multiples of three bytes so Base64 padding only occurs at EOF.
+        for chunk in iter(lambda: source.read(3 * 64 * 1024), b""):
+            check_cancelled(cancel)
+            stream.write(b64encode(chunk).decode("ascii"))
+    stream.write(end)
+    if content_type != "application/octet-stream":
+        stream.write(f'<span class="note">{name}</span>')
+    stream.write("</div>\n")
+
+
+def write_html_attachment(stream, attachment, folder_name, *, open_embedded=None, embedded_ids=None, cancel=None):
+    if open_embedded is not None and attachment.local_name:
+        write_embedded_attachment(stream, attachment, open_embedded, embedded_ids, cancel)
+        return
     name = escape(attachment.name)
     stream.write('<div class="attachment">')
     if attachment.local_name:
@@ -165,14 +211,16 @@ def write_html_attachment(stream, attachment, folder_name):
     stream.write("</div>\n")
 
 
-def start_html(stream, title, summary, sidebar_details):
+def start_html(stream, title, summary, sidebar_details, profile_styles="", *, embedded=False):
+    image_sources = "'self' file: data:" if profile_styles or embedded else "'self' file:"
+    media_sources = "'self' file: data:" if embedded else "'self' file:"
     stream.write(f"""<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src 'self' file:; media-src 'self' file:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src {image_sources}; media-src {media_sources}; base-uri 'none'; form-action 'none'">
 <title>{escape(title)} · Stoat Exporter</title>
-<style>{CHAT_STYLES}</style>
+<style>{CHAT_STYLES}{profile_styles}</style>
 </head><body>
 <aside aria-label="Export details">
   <div class="brand"><span class="mark" aria-hidden="true">#</span> Stoat Exporter</div>
@@ -194,26 +242,65 @@ def close_html(stream):
     stream.write('<div id="latest"></div></div></main></div></body></html>\n')
 
 
-def write_html_references(stream, transcript, folder_name, cancel):
+def write_html_references(stream, transcript, folder_name, cancel, *, open_embedded=None):
     _, _, _, _, attachments = transcript
     summary = f"{len(attachments):,} attachments"
-    start_html(stream, "Attachment references", summary, f"<dt>References</dt><dd>{len(attachments):,}</dd>")
+    embedded = open_embedded is not None
+    title = "Attachments" if embedded else "Attachment references"
+    label = "Attachments" if embedded else "References"
+    start_html(stream, title, summary, f"<dt>{label}</dt><dd>{len(attachments):,}</dd>", embedded=embedded)
     if not attachments:
         stream.write('<p class="empty">No attachments in this export.</p>\n')
+    embedded_ids = {}
     for attachment in attachments.values():
         check_cancelled(cancel)
-        write_html_attachment(stream, attachment, folder_name)
+        write_html_attachment(
+            stream, attachment, folder_name, open_embedded=open_embedded, embedded_ids=embedded_ids, cancel=cancel,
+        )
     close_html(stream)
 
 
-def write_html(stream, transcript, folder_name, cancel):
+def profile_css(profile, css_class):
+    styles = []
+    avatar = profile.avatar and AVATAR_DATA.fullmatch(profile.avatar)
+    if avatar:
+        styles.append(f'.avatar.profile-avatar.{css_class} {{ background-image: url("{profile.avatar}"); }}')
+    colour = profile.colour.strip()
+    if len(colour) <= 500:
+        if SOLID_COLOUR.fullmatch(colour):
+            styles.append(f".{css_class}.profile-name {{ color: {colour}; }}")
+        elif GRADIENT_COLOUR.fullmatch(colour):
+            functions = re.findall(r"([a-z][a-z-]*)\(", colour.lower())
+            if set(functions[1:]) <= GRADIENT_FUNCTIONS:
+                styles.append(
+                    f".{css_class}.profile-name {{ background-image: {colour}; background-color: #e8f0f3; "
+                    "background-clip: text; -webkit-background-clip: text; color: transparent; }"
+                )
+    return "\n".join(styles), bool(avatar)
+
+
+def write_html(stream, transcript, folder_name, cancel, *, profiles=None, open_embedded=None):
     channel, messages, users, nicknames, attachments = transcript
     sidebar_details = f"<dt>Channel ID</dt><dd><code>{escape(channel)}</code></dd>"
     if attachments is not None:
         sidebar_details += f"<dt>Attachments</dt><dd>{len(attachments):,} unique references</dd>"
-    start_html(stream, "Chat history", f"{len(messages):,} messages · UTC", sidebar_details)
+    profile_classes, avatar_authors = {}, set()
+    profile_styles = [PROFILE_STYLES] if profiles else []
+    for index, (user, profile) in enumerate((profiles or {}).items()):
+        check_cancelled(cancel)
+        css_class = f"profile-{index}"
+        style, has_avatar = profile_css(profile, css_class)
+        profile_classes[user] = css_class
+        profile_styles.append(style)
+        if has_avatar:
+            avatar_authors.add(user)
+    start_html(
+        stream, "Chat history", f"{len(messages):,} messages · UTC", sidebar_details, "\n".join(profile_styles),
+        embedded=open_embedded is not None,
+    )
     if not messages:
         stream.write('<p class="empty">No messages in this export.</p>\n')
+    embedded_ids = {}
     previous_author = None
     previous_time = None
     for message_id in sorted(messages):
@@ -234,10 +321,19 @@ def write_html(stream, transcript, folder_name, cancel):
         css_class = "message group" if group else "message"
         stream.write(f'<article class="{css_class}" id="message-{escape(message_id)}">')
         if group:
-            initials = "".join(word[0] for word in author.split()[:2]).upper() or "?"
-            color = sum(map(ord, message["author"])) % 4
-            stream.write(f'<div class="avatar c{color}" aria-hidden="true">{escape(initials)}</div>')
-            stream.write(f'<div class="body"><div class="sender"><strong>{escape(author)}</strong>{timestamp}</div>')
+            user = message["author"]
+            css_profile = profile_classes.get(user)
+            if user in avatar_authors:
+                stream.write(f'<div class="avatar profile-avatar {css_profile}" aria-hidden="true"></div>')
+            else:
+                initials = "".join(word[0] for word in author.split()[:2]).upper() or "?"
+                color = sum(map(ord, user)) % 4
+                stream.write(f'<div class="avatar c{color}" aria-hidden="true">{escape(initials)}</div>')
+            name_class = f' class="profile-name {css_profile}"' if css_profile else ""
+            stream.write(f'<div class="body"><div class="sender"><strong{name_class}>{escape(author)}</strong>')
+            if css_profile and profiles[user].pronouns:
+                stream.write(f'<span class="pronouns">{escape(profiles[user].pronouns)}</span>')
+            stream.write(f'{timestamp}</div>')
         else:
             stream.write(f'<div class="row-time">{timestamp}</div><div class="body">')
         for reply_id in message.get("replies") or []:
@@ -253,7 +349,10 @@ def write_html(stream, transcript, folder_name, cancel):
             stream.write(f'<p class="note">System · {escape(message["system"]["type"])}</p>')
         if attachments:
             for data in message.get("attachments") or []:
-                write_html_attachment(stream, attachments[attachment_key(data)], folder_name)
+                write_html_attachment(
+                    stream, attachments[attachment_key(data)], folder_name,
+                    open_embedded=open_embedded, embedded_ids=embedded_ids, cancel=cancel,
+                )
         for embed in message.get("embeds") or []:
             label = embed.get("url") or embed.get("title") or embed.get("type", "unknown")
             stream.write(f'<p class="note">Embed · {escape(label)}</p>')
@@ -261,7 +360,10 @@ def write_html(stream, transcript, folder_name, cancel):
     close_html(stream)
 
 
-def export_writers(export_format, text_suffix, channel, *, attachments_only, include_text_id, dm_user):
+def export_writers(
+    export_format, text_suffix, channel, *, attachments_only, include_text_id, dm_user,
+    profiles=None, open_embedded=None,
+):
     """Choose renderers that write to a text stream with a caller-supplied attachment path."""
     # Command-line callers keep the existing headers unless an option is supplied.
     if include_text_id is None:
@@ -269,8 +371,12 @@ def export_writers(export_format, text_suffix, channel, *, attachments_only, inc
     id_label = None
     if include_text_id:
         id_label = f"Stoat channel {channel}" if dm_user is None else f"Stoat DM with user {dm_user}"
-    text_writer = partial(write_text_references if attachments_only else write_text, id_label=id_label)
-    html_writer = write_html_references if attachments_only else write_html
+    text_writer = partial(
+        write_text_references if attachments_only else write_text,
+        id_label=id_label, embedded=open_embedded is not None,
+    )
+    html_writer = (partial(write_html_references, open_embedded=open_embedded) if attachments_only
+                   else partial(write_html, profiles=profiles, open_embedded=open_embedded))
     return {
         "text": [(text_suffix, text_writer)],
         "html": [(".html", html_writer)],

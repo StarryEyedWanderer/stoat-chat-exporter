@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import re
+from base64 import b64encode
 from dataclasses import dataclass, field
 from http.client import HTTPException
 from urllib.error import HTTPError
@@ -15,6 +16,8 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 API = "https://api.stoat.chat"
 FILE_API = "https://cdn.stoatusercontent.com"
+AVATAR_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"}
+MAX_AVATAR_BYTES = 1024 * 1024
 ULID = r"[0-7][0-9A-HJKMNP-TV-Z]{25}"
 SESSION_TOKEN = "X-Session-Token"
 BOT_TOKEN = "X-Bot-Token"
@@ -186,7 +189,7 @@ def fetch_page(channel, token, token_header, before, after, limit, cancel):
     )
 
 
-def fetch_history(channel, token, token_header, selection, report, cancel, *, after=None):
+def fetch_history(channel, token, token_header, selection, report, cancel, *, after=None, profiles=None):
     messages, users, nicknames = {}, {}, {}
     before = selection.stop
     while True:
@@ -210,9 +213,13 @@ def fetch_history(channel, token, token_header, selection, report, cancel, *, af
                 break
         for user in page.get("users") or []:
             users.setdefault(user["_id"], user.get("display_name") or user["username"])
+            if profiles is not None:
+                profiles.setdefault(user["_id"], {}).setdefault("user", user)
         for member in page.get("members") or []:
             if member.get("nickname"):
                 nicknames.setdefault(member["_id"]["user"], member["nickname"])
+            if profiles is not None:
+                profiles.setdefault(member["_id"]["user"], {}).setdefault("member", member)
 
         report(f"Fetched {len(messages):,} messages")
         if len(messages) == selection.latest or (selection.first and oldest <= selection.first):
@@ -221,6 +228,40 @@ def fetch_history(channel, token, token_header, selection, report, cancel, *, af
         if cancel.wait(0.75):
             raise ExportCancelled
     return messages, users, nicknames
+
+
+def fetch_role_details(server, token, token_header, cancel):
+    if not isinstance(server, str) or not re.fullmatch(ULID, server):
+        return {}
+    try:
+        details = fetch_json(f"/servers/{server}", token, token_header, cancel, "Server details unavailable.")
+    except (OSError, RuntimeError, HTTPException, ValueError):
+        return {}
+    roles = details.get("roles") if isinstance(details, dict) else None
+    return roles if isinstance(roles, dict) else {}
+
+
+def fetch_avatar_data(avatar_id, cancel):
+    """Fetch a bounded raster thumbnail from Stoat's CDN without credentials."""
+    if not isinstance(avatar_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", avatar_id):
+        return None
+    check_cancelled(cancel)
+    request = Request(f"{FILE_API}/avatars/{avatar_id}", headers={"User-Agent": USER_AGENT})
+    try:
+        with build_opener(NoRedirect()).open(request, timeout=8) as response:
+            mime = response.headers.get_content_type()
+            if mime not in AVATAR_TYPES:
+                return None
+            data = response.read(MAX_AVATAR_BYTES + 1)
+    except HTTPError as error:
+        error.close()
+        return None
+    except (OSError, HTTPException):
+        return None
+    check_cancelled(cancel)
+    if 0 < len(data) <= MAX_AVATAR_BYTES:
+        return f"data:{mime};base64,{b64encode(data).decode('ascii')}"
+    return None
 
 
 def attachment_url(identifier, filename):

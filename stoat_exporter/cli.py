@@ -23,7 +23,7 @@ from .api import (
 )
 from .core import (
     CONTENT_CHOICES, EXPORT_ERRORS, FORMAT_CHOICES, ExportRange, channel_id, collect_speakers,
-    date_range, export_error, fetch_chat, latest_range, message_range, speaker_aliases, user_id,
+    date_range, export_error, fetch_chat, latest_range, message_range, prepare_profiles, speaker_aliases, user_id,
 )
 from .files import DEFAULT_OUTPUT, open_output_folder, output_path, write_export
 
@@ -152,10 +152,12 @@ def build_parser():
                         help="output format (default: text)")
     parser.add_argument("--contents", choices=tuple(CONTENT_CHOICES.values()), default="both",
                         help="export chat text, attachments, or both (default: both)")
-    parser.add_argument("--attachments", choices=("references", "download"), default="references",
-                        help="keep attachment links or download the files (default: references)")
+    parser.add_argument("--attachments", choices=("references", "download", "embed"), default="references",
+                        help="keep links, download the files, or embed them in HTML (default: references)")
     parser.add_argument("--include-text-id", action=argparse.BooleanOptionalAction, default=None,
                         help="include or omit the channel or recipient user ID in text exports")
+    parser.add_argument("--include-profiles", action="store_true",
+                        help="embed profile icons, pronouns, and role colors in HTML transcripts")
     speakers = parser.add_mutually_exclusive_group()
     speakers.add_argument("--review-speakers", action="store_true",
                           help="list distinct speakers and choose whose names to anonymize before saving")
@@ -184,22 +186,25 @@ def build_parser():
 def export(
     channel, token, token_header, selection, output, report, cancel, *,
     dm_user=None, export_format="text", download=False, contents="both",
-    include_text_id=None, select_speakers=None,
+    include_text_id=None, select_speakers=None, include_profiles=False, embed=False,
 ):
+    profile_data = {} if include_profiles and export_format != "text" and contents != "attachments" else None
     channel, messages, users, nicknames = fetch_chat(
-        channel, token, token_header, selection, report, cancel, dm_user=dm_user,
+        channel, token, token_header, selection, report, cancel, dm_user=dm_user, profiles=profile_data,
     )
+    aliases = {}
     if select_speakers is not None and contents != "attachments":
         speakers = collect_speakers(messages, users, nicknames, cancel)
         selected = set(select_speakers(speakers))
         missing = len(selected - speakers.keys())
         if missing:
             report(f"Selected user IDs with no messages in this range: {missing:,}")
-        nicknames = nicknames | speaker_aliases(speakers, selected)
+        aliases = speaker_aliases(speakers, selected)
+    profiles = prepare_profiles(messages, profile_data, aliases, token, token_header, report, cancel) if profile_data else None
     saved = write_export(
-        output, channel, messages, users, nicknames, report, cancel,
+        output, channel, messages, users, nicknames | aliases, report, cancel,
         export_format=export_format, download=download, contents=contents,
-        include_text_id=include_text_id, dm_user=dm_user if include_text_id else None,
+        include_text_id=include_text_id, dm_user=dm_user if include_text_id else None, profiles=profiles, embed=embed,
     )
     return len(messages), saved
 
@@ -213,6 +218,8 @@ def main(argv=None):
     options = argv[:argv.index("--")] if "--" in argv else argv
     parser.json_output = "--json" in options
     args = parser.parse_args(argv)
+    if args.attachments == "embed" and args.contents != "text" and args.format == "text":
+        parser.error("--attachments embed requires --format html or --format both")
     if args.dm_user and args.bot:
         parser.error("--dm-user requires a Stoat session token")
     if args.sign_in:
@@ -260,7 +267,8 @@ def main(argv=None):
             args.channel, token, token_header, selection, output,
             lambda message: print(message, file=sys.stderr), Event(), dm_user=args.dm_user,
             export_format=args.format, download=args.attachments == "download", contents=args.contents,
-            include_text_id=args.include_text_id, select_speakers=select_speakers,
+            include_text_id=args.include_text_id, select_speakers=select_speakers, include_profiles=args.include_profiles,
+            embed=args.attachments == "embed",
         )
     except EXPORT_ERRORS as error:
         message = export_error(error)
@@ -293,7 +301,7 @@ def main(argv=None):
     else:
         if paths:
             summary = (
-                f"{saved.attachment_count:,} attachment references"
+                f"{saved.attachment_count:,} {'embedded attachments' if saved.embedded else 'attachment references'}"
                 if args.contents == "attachments" else f"{total:,} messages"
             )
             print(f"Saved {summary} to: {', '.join(paths)}")
